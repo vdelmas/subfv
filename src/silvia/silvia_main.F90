@@ -17,7 +17,7 @@ program main
     type(mesh_type) :: mesh
     type(mpi_send_recv_type) :: mpi_send_recv
 
-    integer(kind=ENTIER) :: i
+    integer(kind=ENTIER) :: i, j, id_vert
     integer(kind=ENTIER) :: iter, iter_write_sol
 
     real(kind=DOUBLE) :: volume_err, diam
@@ -32,6 +32,8 @@ program main
     real(kind=DOUBLE), allocatable :: hess_p(:, :, :, :) ! (5, 3, 3, n_vert)
 
     real(kind=DOUBLE), dimension(:,:,:), allocatable :: qpw, qpw_face, qpw_vol
+
+    real(kind=DOUBLE), allocatable :: tag(:)
 
 
     call MPI_INIT(mpi_ierr)
@@ -60,7 +62,18 @@ program main
     allocate(hess_p(5,3,3,mesh%n_vert))
     allocate(sol_w(5,mesh%n_elems))
     allocate(rhs(5,mesh%n_elems))
+    allocate(tag(mesh%n_vert))
     allocate(sum_lambda(mesh%n_elems))
+
+    tag=0.0_DOUBLE
+    do i=1, mesh%n_faces
+      if (mesh%face(i)%right_neigh<0) then
+        do j=1, mesh%face(i)%n_vert
+          id_vert = mesh%face(i)%vert(j)
+          tag(id_vert) = real(-mesh%face(i)%right_neigh, kind=DOUBLE)
+        end do
+      end if
+    end do
 
     allocate(qpw_face(4,9,mesh%n_faces))
     ! Reserve enough points for both prism (6-pt) and hexahedron (8-pt)
@@ -281,6 +294,7 @@ subroutine write_vtu(mesh, sol, me, idx)
     call write_file_vtu_cell_vector(mesh, trim(adjustl(fname)), fn_v, fn_pv, grad_rho_cell, 'grad_rho_cell')
     call write_file_vtu_end_cell_data(mesh, trim(adjustl(fname)), fn_v, fn_pv)
     call write_file_vtu_start_vert_data(mesh, trim(adjustl(fname)), fn_v, fn_pv)
+    call write_file_vtu_vert_scalar(mesh, trim(adjustl(fname)), fn_v, fn_pv, tag,  'tag')
     call write_file_vtu_vert_vector(mesh, trim(adjustl(fname)), fn_v, fn_pv, grad_rho_vert, 'grad_rho_vert')
     call write_file_vtu_end_vert_data(mesh, trim(adjustl(fname)), fn_v, fn_pv)
     call close_file_vtu(mesh, trim(adjustl(fname)), fn_v, fn_pv)
