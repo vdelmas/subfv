@@ -245,6 +245,7 @@ add_executable(subfveulerho      src/euler_ho/euler_ho_main.F90)
 add_executable(subfvahotest      src/arbitrary_high_order/arbitrary_high_order_main.F90)
 add_executable(subfvale          src/ale/ale_main.F90)
 add_executable(subfvshockadapt   src/shock_adapt/shock_adapt_main.F90)
+add_executable(subfvpierre       src/pierre/pierre_main.F90)
 
 target_link_libraries(subfvns          ns)
 target_link_libraries(subfvshear       ns)
@@ -256,6 +257,7 @@ target_link_libraries(subfveulerho     euler_ho)
 target_link_libraries(subfvahotest     arbitrary_high_order)
 target_link_libraries(subfvale         ale)
 target_link_libraries(subfvshockadapt  shock_adapt)
+target_link_libraries(subfvpierre      core)
 
 install(TARGETS subfvns subfvshear subfvacoustic subfvlagrange subfvgreshoconv subfvrbf subfvale subfvshockadapt
   RUNTIME DESTINATION bin
