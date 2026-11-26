@@ -118,9 +118,10 @@ def main():
                            cwd=run, check=True, stdout=subprocess.DEVNULL)
 
         print(f"[{name}] ls={ls:g}: {n_cells} cells ...", flush=True)
+        command = (["mpirun", "-np", str(args.np), BIN, "input_data.f"]
+                   if args.np > 1 else [BIN, "input_data.f"])
         with open(os.path.join(run, "log.txt"), "w") as log:
-            res = subprocess.run(["mpirun", "-np", str(args.np), BIN, "input_data.f"],
-                                 cwd=run, stdout=log, stderr=subprocess.STDOUT)
+            res = subprocess.run(command, cwd=run, stdout=log, stderr=subprocess.STDOUT)
         if res.returncode != 0:
             sys.exit(f"subfvsilvia failed for ls={ls:g} (exit {res.returncode}), see {run}/log.txt")
 
@@ -131,7 +132,7 @@ def main():
     # table: mean L1 error of rho, u, v, p and observed order between meshes
     names = ["rho", "u", "v", "p"]
     comp = [0, 1, 2, 4]
-    dat = os.path.join(outroot, "convergence.dat")
+    dat = os.path.join(outroot, "convergence_isentropic.dat")
     with open(dat, "w") as f:
         f.write(f"# {name}  tmax={args.tmax:g} cfl={args.cfl:g}  mean L1 error over |x|,|y|<3\n")
         f.write("# ls h n_cells " + " ".join(f"err_{n}" for n in names)

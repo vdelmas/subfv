@@ -7,12 +7,12 @@
   scheme = 'SCHEME_PLACEHOLDER'
   subface_quadrature = 'QUAD_PLACEHOLDER'
   subface_quad = SUBFACE_QUAD_PLACEHOLDER
-
+  
   cfl  = CFL_PLACEHOLDER
   tmax = TMAX_PLACEHOLDER
-  n_iter_write_sol = 0
-  n_iter_print = 100
-  n_max_iter = 1000000
+  n_iter_write_sol = N_ITER_WRITE_SOL_PLACEHOLDER
+  n_iter_print = N_ITER_PRINT_PLACEHOLDER
+  n_max_iter = N_MAX_ITER_PLACEHOLDER
 
   init_sedov = .true.
   boundary_2d = .true.

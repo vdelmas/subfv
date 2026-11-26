@@ -4,7 +4,7 @@ SetFactory("Built-in");
 Mesh.MshFileVersion = 4.1;
 Mesh.ElementOrder = 1;
 Mesh.RecombineAll = 1;
-n = 121;
+n = 61;
 dx = 2.4/n;
 
 Point(1) = {-1.2, -1.2, 0, dx};

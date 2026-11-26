@@ -10,7 +10,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(HERE, "..", "..", "build", "subfvsilvia")
 GEO = os.path.join(HERE, "oddeven.geo")
 GAMMA = 7.0 / 5.0
-DX = 0.5
+DX = 1.0
 PERTURBATION = 1.0e-6
 
 

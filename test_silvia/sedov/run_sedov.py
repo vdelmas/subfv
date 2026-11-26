@@ -37,6 +37,9 @@ def main():
                     help="use subfaces (true) or full faces (false)")
     ap.add_argument("--no-subface-quad", dest="subface_quad", action="store_false")
     ap.add_argument("--tmax", type=float, default=1.0)
+    ap.add_argument("--imax", type=int, default=1000000)
+    ap.add_argument("--iwrite", type=int, default=0)
+    ap.add_argument("--iprint", type=int, default=1000)
     ap.add_argument("--cfl", type=float, default=0.5)
     ap.add_argument("--np", type=int, default=8)
     ap.add_argument("--tag", default="")
@@ -55,6 +58,9 @@ def main():
         "SUBFACE_QUAD_PLACEHOLDER": ".true." if args.subface_quad else ".false.",
         "CFL_PLACEHOLDER": repr(args.cfl),
         "TMAX_PLACEHOLDER": repr(args.tmax),
+        "N_MAX_ITER_PLACEHOLDER": str(args.imax),
+        "N_ITER_WRITE_SOL_PLACEHOLDER": str(args.iwrite),
+        "N_ITER_PRINT_PLACEHOLDER": str(args.iprint),
     }
     for key in sorted(replacements, key=len, reverse=True):
         template = template.replace(key, replacements[key])
