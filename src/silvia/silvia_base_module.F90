@@ -190,14 +190,12 @@ module silvia_base_module
   public :: init_sol
   public :: compute_dt
   public :: compute_rhs
-  ! public :: test_reconstruction_exactness
   public :: compute_cell_moments
   public :: primit_to_conserv
   public :: conserv_to_primit
   public :: print_bcs
   public :: count_elems
-  public :: face_geometry
-	public :: reconstruct, aho_reconstruction
+  public :: reconstruct, aho_reconstruction
 
   ! Cache of each cell's own second geometric moment about its centroid,
   ! M_jk(i) = (1/V_i) * int_cell (x_j - xc_j)(x_k - xc_k) dV -- a pure
@@ -617,8 +615,6 @@ contains
     if (order >= 2) call aho_reconstruction(mesh, qpw, reconstruction_data, grad, hess, grad_p, hess_p, &
       num_procs, mpi_send_recv)
 
-    !BJ
-
     rhs        = 0.0_DOUBLE
     sum_lambda = 0.0_DOUBLE
     if (subface_quad) then
@@ -635,8 +631,7 @@ contains
   end subroutine compute_rhs
 
   subroutine subface_flux_loop(mesh, qpw, sol, prim, grad, hess, grad_p, hess_p, rhs, sum_lambda, t)
-    use ns_euler_rs_module, only: compute_lambdas_and_solve_nodal_velocity_new, &
-      compute_lambdas_and_solve_nodal_velocity_xq, multi_point, &
+    use ns_euler_rs_module, only: compute_lambdas_and_solve_nodal_velocity_xq, &
       compute_lambdas_and_solve_nodal_ener_xq, multi_point_ener
 
     implicit none
@@ -652,15 +647,10 @@ contains
     real(kind=DOUBLE), dimension(mesh%n_elems),    intent(inout) :: sum_lambda
     real(kind=DOUBLE), intent(in) :: t
 
-    integer(kind=ENTIER) :: iface, il, ir, iv, n_fvert, q, inode
-    integer(kind=ENTIER) :: iloop, m
-    integer(kind=ENTIER) :: i, j, k, id_sub_face, id_face
+    integer(kind=ENTIER) :: iface, il, ir, iv, i, j, k, m, id_sub_face
     real(kind=DOUBLE), dimension(3) :: norm, xface
-    real(kind=DOUBLE), dimension(:, :),  allocatable :: face_coords
     real(kind=DOUBLE), dimension(5) :: wL, wR, sol_l, sol_r
     real(kind=DOUBLE), dimension(5,2) :: lr_flux
-    real(kind=DOUBLE) :: lambda
-    logical :: is_zsubface
 
     integer(kind=ENTIER) :: ng
     real(kind=DOUBLE), dimension(:, :), allocatable :: sol_w_l, sol_w_r, norm_list, xq_list
@@ -689,15 +679,12 @@ contains
 
       do j = 1, mesh%vert(i)%n_sub_faces_neigh
         id_sub_face = mesh%vert(i)%sub_face_neigh(j)
-        id_face = mesh%sub_face(id_sub_face)%mesh_face
         il   = mesh%sub_face(id_sub_face)%left_elem_neigh
         ir   = mesh%sub_face(id_sub_face)%right_elem_neigh
         norm = mesh%sub_face(id_sub_face)%norm
         area = mesh%sub_face(id_sub_face)%area
 
-        is_zsubface = boundary_2d .and. abs(abs(norm(3)) - 1.0_DOUBLE) < 1.0e-6_DOUBLE
-
-        ! we use MP scheme only in one quadrature point per subface, for now...
+        ! The nodal multi-point solve uses the first quadrature point.
         wL = reconstruct(prim, grad, hess, il, qpw(1:3,1,id_sub_face), mesh%elem(il)%coord)
         if (ir > 0) then
           wR = reconstruct(prim, grad, hess, ir, qpw(1:3,1,id_sub_face), mesh%elem(ir)%coord)
@@ -721,14 +708,13 @@ contains
       grade_node = 0.0_DOUBLE
       hessv_node = 0.0_DOUBLE
       hesse_node = 0.0_DOUBLE
-      if (order == 2) then !MODIF
+      if (order == 2) then
         gradv_node = grad_p(2:4, :, i)
 
-        !grade
+        ! Recover the nodal energy gradient from the flux balance.
         grade_node = 0.0_DOUBLE
         do j = 1, mesh%vert(i)%n_sub_faces_neigh
           id_sub_face = mesh%vert(i)%sub_face_neigh(j)
-          id_face = mesh%sub_face(id_sub_face)%mesh_face
           il   = mesh%sub_face(id_sub_face)%left_elem_neigh
           ir   = mesh%sub_face(id_sub_face)%right_elem_neigh
           norm = mesh%sub_face(id_sub_face)%norm
@@ -779,9 +765,7 @@ contains
         end if
       end if
 
-      !Solve the nodal system 
-      !call compute_lambdas_and_solve_nodal_velocity_new(ng, weight,&
-      !  norm_list, lambda_l, lambda_r, sol_w_l, sol_w_r, v_node)
+      ! Solve for nodal velocity using states at the quadrature locations.
       call compute_lambdas_and_solve_nodal_velocity_xq(ng, weight,&
         norm_list, lambda_l, lambda_r, sol_w_l, sol_w_r, v_node, gradv_node, hessv_node, &
          xq_list, mesh%vert(i)%coord)
@@ -804,7 +788,6 @@ contains
       !Compute flux integral on subface
       do j = 1, mesh%vert(i)%n_sub_faces_neigh
         id_sub_face = mesh%vert(i)%sub_face_neigh(j)
-        id_face = mesh%sub_face(id_sub_face)%mesh_face
         il   = mesh%sub_face(id_sub_face)%left_elem_neigh
         ir   = mesh%sub_face(id_sub_face)%right_elem_neigh
         norm = mesh%sub_face(id_sub_face)%norm
@@ -833,8 +816,6 @@ contains
             else if (ir < 0) then
               if (bc_euler_id(-ir) == BC_EULER_WALL) vn_nodal = 0.0_DOUBLE
             end if
-            !call multi_point(sol_w_l(:, j), sol_w_r(:, j), norm, lr_flux, vn_nodal, &
-            !  lambda_l(j), lambda_r(j), sl, sr)
             call multi_point_ener(sol_w_l(:, j), sol_w_r(:, j), norm, lr_flux, vn_nodal, e_node_q, &
               lambda_l(j), lambda_r(j), sl, sr)
             ! lr_flux is per unit area; lr_flux(:, 2) is already the right cell's
@@ -954,7 +935,6 @@ contains
 
     integer(kind=ENTIER) :: id_face
     real(kind=DOUBLE), dimension(3) :: face_coord
-    real(kind=DOUBLE), dimension(5) :: w_pf
 
     if (re > 0) then
       print*, "re > 0, bad use of compute right sate !"
@@ -1310,9 +1290,6 @@ contains
           wR = reconstruct(prim, grad, hess, ir, xface, mesh%elem(ir)%coord)
         else
           ! Boundary: reconstruct left then apply BC
-          ! here is outflowsupersonic
-          !wR = wL
-          !wR = ghost_prim(xface, norm, wL, -ir, t)
           id_sub_face = mesh%face(iface)%sub_face(1)
           sol_l = primit_to_conserv(wL)
           call compute_right_state(mesh, id_sub_face, ir, sol_l, sol_r)
@@ -1342,64 +1319,6 @@ contains
     end do
     deallocate(nodal_lam_l,nodal_lam_r,nodal_vn,nodal_e)
   end subroutine face_flux_loop
-
-  subroutine face_geometry(mesh)
-    type(mesh_type), intent(in) :: mesh
-    integer(kind=ENTIER) :: iface, il, ir
-    real(kind=DOUBLE), dimension(3) :: norm
-    real(kind=DOUBLE) :: area, nabs
-  
-    do iface = 1, mesh%n_faces
-      il   = mesh%face(iface)%left_neigh
-      ir   = mesh%face(iface)%right_neigh
-      ! Skip ghost-owned faces
-      if (mesh%elem(il)%is_ghost) cycle
-
-      norm = mesh%face(iface)%norm
-      nabs = sqrt(norm(1)**2+norm(2)**2+norm(3)**2)
-      area = mesh%face(iface)%area
-      print*, 'face area=', area, 'norm abs=', nabs
-    end do
-  end subroutine face_geometry
-
-  ! Ghost cell primitive state for boundary condition
-  ! function ghost_prim(xf, norm, wL, id_bc, t) result(wR)
-  !   real(kind=DOUBLE), dimension(3), intent(in) :: xf, norm
-  !   real(kind=DOUBLE), dimension(5), intent(in) :: wL
-  !   integer(kind=ENTIER), intent(in) :: id_bc
-  !   real(kind=DOUBLE), intent(in) :: t
-  !   real(kind=DOUBLE), dimension(5) :: wR
-
-  !   real(kind=DOUBLE) :: vn
-
-  !   if (id_bc < 1 .or. id_bc > n_bc) then
-  !     ! Default: slip wall (mirror normal velocity)
-  !     wR    = wL
-  !     vn    = dot_product(wL(2:4), norm)
-  !     wR(2) = wL(2) - 2.0_DOUBLE * vn * norm(1)
-  !     wR(3) = wL(3) - 2.0_DOUBLE * vn * norm(2)
-  !     wR(4) = wL(4) - 2.0_DOUBLE * vn * norm(3)
-  !     return
-  !   end if
-
-  !   ! bc_type_id resolved once in read_params -- see its declaration.
-  !   select case (bc_type_id(id_bc))
-  !   case (BC_EULER_FREESTREAM)
-  !     wR = bc_val(:, id_bc)
-  !   case (BC_EULER_OUTFLOWSUPERSONIC)
-  !     ! Zero-gradient extrapolation: valid where every characteristic
-  !     ! leaves the domain (locally supersonic outflow).
-  !     wR = wL
-  !   case default
-  !     ! BC_WALL (also the fallback for blank/unrecognized bc_type,
-  !     ! matching the old string select case's behavior)
-  !     wR    = wL
-  !     vn    = dot_product(wL(2:4), norm)
-  !     wR(2) = wL(2) - 2.0_DOUBLE * vn * norm(1)
-  !     wR(3) = wL(3) - 2.0_DOUBLE * vn * norm(2)
-  !     wR(4) = wL(4) - 2.0_DOUBLE * vn * norm(3)
-  !   end select
-  ! end function ghost_prim
 
   pure function euler_flux(w, n) result(F)
     real(kind=DOUBLE), dimension(5), intent(in) :: w
@@ -2164,15 +2083,8 @@ subroutine tet_rule(coords, order, pts, wts)
     pts(:, 5) = 0.5_DOUBLE*v4 + (v1+v2+v3)/6.0_DOUBLE
     wts(2:5) = 9.0_DOUBLE / 20.0_DOUBLE * vol
 
-  case (4)   ! 11 pts, Keast order 4. Centroid orbit (1 pt) + S31(a)
-    ! orbit (4 pts, perms of (a,a,a,1-3a)) + S22(b) orbit (6 pts, perms
-    ! of (b,b,1/2-b,1/2-b)). Derived from scratch via symbolic
-    ! moment-matching (sympy) against the exact reference-tetrahedron
-    ! integrals of every monomial up to degree 4, not transcribed from
-    ! a table -- verified numerically afterward to ~1e-17 max error
-    ! (see aho-mpi-ghost-stencil-bug memory / tex_arbitrary_high_order
-    ! for the derivation script). Matches the classical Keast(1986)
-    ! degree-4 rule.
+  case (4)   ! 11-point Keast rule, exact for degree 4.
+    ! Centroid, four-point S31 orbit and six-point S22 orbit.
     block
       real(kind=DOUBLE), parameter :: a = 1.0_DOUBLE/14.0_DOUBLE
       real(kind=DOUBLE), parameter :: b = 0.25_DOUBLE - sqrt(70.0_DOUBLE)/56.0_DOUBLE
@@ -2198,27 +2110,10 @@ subroutine tet_rule(coords, order, pts, wts)
       wts(6:11) = wb * vol
     end block
 
-  case default   ! order >= 5: 15 pts, degree-5. Centroid orbit (1 pt)
-    ! + S31(a) orbit (4 pts, perms of (a,a,a,1-3a)) + S31(b) orbit (4
-    ! pts, perms of (b,b,b,1-3b), a second, independent S31 family --
-    ! degree 4 alone needs only one S31 orbit, degree 5 needs two) +
-    ! S22(c) orbit (6 pts, perms of (c,c,d,d), d=1/2-c). All three
-    ! shape parameters and four weights derived from scratch by
-    ! symbolic moment-matching (sympy/mpmath, Levenberg-Marquardt
-    ! refined to 50+ digits) against the exact reference-tetrahedron
-    ! integral of every monomial up to degree 5, not transcribed from
-    ! a table -- this particular real root of the (overdetermined,
-    ! 18-equation/7-unknown) moment system was chosen because it has
-    ! every point strictly interior and every weight strictly positive
-    ! (other real roots of the same ansatz exist but place a point
-    ! outside the tet or a negative weight). Verified numerically
-    ! afterward to ~1e-17 max error over every monomial up to degree 5,
-    ! and confirmed genuinely NOT exact at degree 6 (~1e-4 relative
-    ! error there, as expected for a degree-5 rule). Replaces the
-    ! previous fallback that silently reused the degree-4, 11-pt rule
-    ! for order>=5. Order >= 6 still has no verified rule of its own
-    ! and reuses this one, so a request for a true degree-6 tet
-    ! quadrature remains inexact by this same ~1e-4 margin.
+  case default   ! 15-point rule, exact for degree 5; reused for order >= 6.
+    ! The rule combines the centroid, two S31 orbits and one S22 orbit.
+    ! Its degree-5 accuracy is verified; no degree-6 tetrahedron rule is
+    ! available here, so order >= 6 uses this same rule.
     block
       real(kind=DOUBLE), parameter :: a  = 0.09198569323008009_DOUBLE
       real(kind=DOUBLE), parameter :: b  = 0.3196170515859492_DOUBLE

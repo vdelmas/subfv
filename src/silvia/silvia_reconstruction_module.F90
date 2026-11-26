@@ -1,13 +1,12 @@
 module silvia_reconstruction_module
-	! use silvia_base_module
-	use precision_module
+  use precision_module
   use mesh_module
   
-	implicit none
+  implicit none
 
-	public :: reconstruct, ls_reconstruction
+  public :: reconstruct, ls_reconstruction
 
-	contains
+  contains
 
   ! Polynomial reconstruction of primitive variable w at point xq from cell i.
   ! Hierarchical fallback: if an order-p reconstruction gives unphysical
@@ -40,10 +39,8 @@ module silvia_reconstruction_module
           'compute_cell_moments(mesh) once, right after compute_geometry_mesh.'
         error stop 1
       end if
-      ! Always build from scratch: cell value + gradient + Hessian, MINUS
-      ! the cell's own curvature-average bias (see compute_cell_moments)
-      ! so that this polynomial's cell average is prim(:,i), not its
-      ! value at xc plus a spurious O(h^2) offset.
+      ! Subtract the cell-average quadratic contribution so the polynomial
+      ! mean remains equal to the stored finite-volume value.
       w_try = prim(:, i) + matmul(grad(:, :, i), dx)
       do j = 1, 3
         do k = 1, 3
@@ -59,7 +56,7 @@ module silvia_reconstruction_module
     w(5) = max(w(5), 1.0e-12_DOUBLE)
   end function reconstruct
 
-	! Returns .true. if w_cand is a physically acceptable reconstruction
+  ! Returns .true. if w_cand is a physically acceptable reconstruction
   ! relative to the reference state w_ref.
   ! Rejects: negative rho or p; velocity more than 20x the reference speed + c.
   pure function physical_state(w_cand, w_ref) result(ok)
@@ -80,7 +77,7 @@ module silvia_reconstruction_module
     ok = .true.
   end function physical_state
 
-	! ================================================================
+  ! ================================================================
   ! Internal subroutines
   ! ================================================================
 
@@ -139,24 +136,9 @@ module silvia_reconstruction_module
         end do
       end do
 
-      ! Ring-expand (neighbours of neighbours, etc.) when the immediate
-      ! vertex-neighbour ring doesn't have enough cells to determine the
-      ! unknowns actually alive on THIS mesh -- e.g. a nominal order-3 fit
-      ! has 5 unknowns (boundary_2d: dx,dy,dxx,dxy,dyy), but on a
-      ! single-row-in-y mesh (subfv's Sod tube convention) every neighbour
-      ! shares the same y, so dy/dxy/dyy are identically zero columns and
-      ! only 2 unknowns (dx,dxx) are really determinable -- n_needed
-      ! (below) tracks that reduced count, recomputed as the ring grows,
-      ! so the stencil stays as narrow (and thus as locally accurate) as
-      ! the data actually require instead of always demanding the full,
-      ! nominal n_coeff neighbours even when most of those unknowns are
-      ! degenerate. Previously this used a fixed n_coeff target and simply
-      ! gave up (`cycle`, leaving grad=hess at their initialized 0) when
-      ! the immediate ring fell short of it, silently degrading every
-      ! order-3 ls_reconstruction cell to order 1 on the whole Sod-tube
-      ! mesh family. Mirrors arbitrary_high_order_module's
-      ! gather_ls_neighbors ring growth; the degeneracy detection mirrors
-      ! its compute_nodal_derivative_at_vertex direction-spread check.
+      ! Expand the stencil until it contains enough independent neighbours.
+      ! Degenerate coordinate directions remove the corresponding unknowns;
+      ! this lets a nominally 2D/3D fit work on thin or one-dimensional meshes.
       ring_start = 1
       do
         n_needed = count_needed_coeffs()
@@ -180,27 +162,12 @@ module silvia_reconstruction_module
 
       allocate(Amat(n_neigh, n_coeff))
 
-      ! Characteristic length for THIS cell, used to nondimensionalize the
-      ! design matrix columns before solving (see Lref note below) --
-      ! cube root of the cell volume is a reasonable, cheap proxy for its
-      ! own size regardless of cell shape.
+      ! Scale coordinates by a cell-size estimate to keep linear and
+      ! quadratic columns of the fit comparable in magnitude.
       Lref = max(mesh%elem(i)%volume, 1.0e-300_DOUBLE)**(1.0_DOUBLE/3.0_DOUBLE)
 
-      ! Build the design matrix A weighted by w_j = 1/dist_j (inverse-distance).
-      ! Row j of Amat is scaled by sqrt(w_j) = 1/sqrt(dist_j) so that
-      ! ATA = A^T W A  and  ATb = A^T W b  (with W = diag(w_j)). Columns are
-      ! built from ddx/Lref etc (order-1 in the SCALED offset), not raw
-      ! ddx -- found necessary 2026-09-14: with raw offsets, the linear-term
-      ! columns (~dx*wt) and quadratic-term columns (~dx^2*wt) differ in
-      ! scale by a factor of ~1/dx, which at a fine mesh (dx=0.01) inflates
-      ! ATA's condition number enough to genuinely corrupt the solve (order-3
-      ! ls_reconstruction was found NOT exact -- Linf 5e-4 instead of machine
-      ! precision -- on a degree-2 test polynomial on a genuinely-3D
-      ! pseudo-1D mesh; a plain absolute-vs-relative pivot-tolerance fix,
-      ! tried first, made no difference, pointing at conditioning rather
-      ! than a threshold). x_coeff comes back in these SCALED units and is
-      ! divided back down by the matching power of Lref where grad/hess are
-      ! assigned below.
+      ! Weight each neighbour by inverse distance. The fitted coefficients
+      ! use scaled coordinates and are converted back to physical units below.
       do jn = 1, n_neigh
         xcj = mesh%elem(neigh_list(jn))%coord
         ddx = xcj(1) - xci(1)

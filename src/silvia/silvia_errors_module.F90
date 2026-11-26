@@ -1,35 +1,35 @@
 module silvia_errors_module
-	use precision_module
+  use precision_module
   use mesh_module
-	use silvia_base_module
-	implicit none
+  use silvia_base_module
+  implicit none
 
-	public :: compute_error_test
-	public :: compute_error_isentropic
-	public :: compute_error_gresho
+  public :: compute_error_test
+  public :: compute_error_isentropic
+  public :: compute_error_gresho
 
 contains
 
-	subroutine compute_error_test(mesh, qpw, sol, t, mach, volume, h_err, l2_err)
-		type(mesh_type), intent(in) :: mesh
+  subroutine compute_error_test(mesh, qpw, sol, t, mach, volume, h_err, l2_err)
+    type(mesh_type), intent(in) :: mesh
     real(kind=DOUBLE), dimension(:,:,:), intent(in) :: qpw
     real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
     real(kind=DOUBLE), intent(in) :: t
-		real(kind=DOUBLE), intent(in) :: mach
-		real(kind=DOUBLE), intent(inout) :: h_err, volume
+    real(kind=DOUBLE), intent(in) :: mach
+    real(kind=DOUBLE), intent(inout) :: h_err, volume
     real(kind=DOUBLE), dimension(5), intent(inout) :: l2_err
 
-		if (init_uniform) then
-      ! still nothign to do
+    if (init_uniform) then
+      ! No analytical error is defined for this initialization.
     else if (init_1drp) then
-      ! still nothign to do
+      ! No analytical error is defined for this initialization.
     else if (init_isentropic_vortex) then
-			call compute_error_isentropic(mesh,qpw,sol,t,volume,h_err,l2_err)
+      call compute_error_isentropic(mesh,qpw,sol,t,volume,h_err,l2_err)
     else if (init_gresho) then
       call compute_error_gresho(mesh,qpw,sol,mach,volume,h_err,l2_err)
     end if
 
-	end subroutine compute_error_test
+  end subroutine compute_error_test
 
   subroutine compute_error_isentropic(mesh, qpw, sol, t, volume, diam, error)
     type(mesh_type), intent(in) :: mesh
@@ -37,7 +37,7 @@ contains
     real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
     real(kind=DOUBLE), intent(in) :: t
     real(kind=DOUBLE), dimension(5), intent(inout) :: error
-		real(kind=DOUBLE), intent(inout) :: volume, diam
+    real(kind=DOUBLE), intent(inout) :: volume, diam
     
     integer(kind=ENTIER) :: i,q
     real(kind=DOUBLE), dimension(5) :: wexact, wsol, wq, uexact_avg
@@ -81,8 +81,8 @@ contains
     type(mesh_type), intent(in) :: mesh
     real(kind=DOUBLE), dimension(:,:,:), intent(in) :: qpw
     real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
-		real(kind=DOUBLE), intent(in) :: mach
-		real(kind=DOUBLE), dimension(5), intent(inout) :: error
+    real(kind=DOUBLE), intent(in) :: mach
+    real(kind=DOUBLE), dimension(5), intent(inout) :: error
     real(kind=DOUBLE), intent(inout) :: volume
     real(kind=DOUBLE), intent(inout) :: diam
 

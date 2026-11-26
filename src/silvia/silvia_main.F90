@@ -13,17 +13,14 @@ program main
   
     implicit none
 
-    integer :: funit
     integer :: mpi_ierr, me, num_procs
     type(mesh_type) :: mesh
     type(mpi_send_recv_type) :: mpi_send_recv
 
-    integer(kind=ENTIER) :: i, le, re, i_bc
+    integer(kind=ENTIER) :: i
     integer(kind=ENTIER) :: iter, iter_write_sol
-    integer(kind=ENTIER) :: n_elems_loc, n_elems_ghost, n_elems_tot
-    
-    real(kind=DOUBLE) :: area, volume_err, diam
-    real(kind=DOUBLE), dimension(3) :: n
+
+    real(kind=DOUBLE) :: volume_err, diam
     real(kind=DOUBLE), dimension(:,:), allocatable :: sol, sol_w, sol1, sol2
     real(kind=DOUBLE), dimension(5) :: err
     real(kind=DOUBLE), dimension(:,:), allocatable :: rhs
@@ -90,8 +87,6 @@ program main
     call init_sol(mesh, qpw_vol, sol, num_procs)
     if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
     
-    ! call face_geometry(mesh)
-
     t=0.0_DOUBLE
     dt=0.0_DOUBLE
     iter=0
@@ -101,10 +96,9 @@ program main
     iter_write_sol = 1
     
     do while (t<tmax .AND. iter<n_max_iter)
-    ! do while (t<tmax)  
       call mpi_barrier(mpi_comm_world, mpi_ierr)
 
-      ! SSP-RK3 stage 1: u1 = u0 + dt * L(u0). A time-dependent BC uses the
+      ! Evaluate the residual from the current state and choose the timestep.
       do i=1, mesh%n_elems
         sol_w(:,i) = conserv_to_primit(sol(:,i))
       end do
@@ -119,16 +113,13 @@ program main
 
       select case (order)
         case (1)
-          !
+          ! Forward Euler.
           sol = sol + dt * rhs
           if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)  
-          !
         case (2)
-          !
-          ! First step of SSP RK 
+          ! Two-stage SSP Runge-Kutta.
           sol1 = sol + dt * rhs
           if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol1)
-          ! Second step of SSP RK 
           do i=1, mesh%n_elems
             sol_w(:,i) = conserv_to_primit(sol1(:,i))
           end do
@@ -139,13 +130,10 @@ program main
           end if
           sol = 0.5_DOUBLE * sol + 0.5_DOUBLE * (sol1 + dt * rhs)
           if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
-          ! 
         case (3)
-          ! 
-          ! First step of SSP RK
+          ! Three-stage SSP Runge-Kutta.
           sol1 = sol + dt * rhs
           if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol1)
-          ! Second step of SSP RK 
           do i=1, mesh%n_elems
             sol_w(:,i) = conserv_to_primit(sol1(:,i))
           end do
@@ -156,7 +144,6 @@ program main
           end if
           sol2 = 0.75_DOUBLE * sol + 0.25_DOUBLE * (sol1 + dt * rhs)
           if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol2)
-          ! Third step of SSP RK 
           do i=1, mesh%n_elems
             sol_w(:,i) = conserv_to_primit(sol2(:,i))
           end do
@@ -167,13 +154,11 @@ program main
           end if
           sol  = (1.0_DOUBLE/3.0_DOUBLE) * sol + (2.0_DOUBLE/3.0_DOUBLE) * (sol2 + dt * rhs)
           if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
-          !
         case default
-          !
+          ! Fall back to Forward Euler for unsupported orders.
           sol = sol + dt * rhs
           if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)  
-          ! 
-        end select
+      end select
 
       ! Periodic output
       if (n_iter_write_sol > 1 .or. n_iter_write_sol==-1) then
