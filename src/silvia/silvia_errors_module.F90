@@ -49,7 +49,9 @@ contains
       if (mesh%elem(i)%is_ghost) then
         cycle
       else 
-        if (abs(mesh%elem(i)%coord(1)) < 3.0_DOUBLE .and. abs(mesh%elem(i)%coord(2)) < 3.0_DOUBLE .and. abs(mesh%elem(i)%coord(3)) < 3.0_DOUBLE) then
+        if (abs(mesh%elem(i)%coord(1)) < 3.0_DOUBLE .and. &
+            abs(mesh%elem(i)%coord(2)) < 3.0_DOUBLE .and. &
+            abs(mesh%elem(i)%coord(3)) < 3.0_DOUBLE) then
           if (order<=2) then
             call sol_isentropic_vortex(mesh%elem(i)%coord, wexact, t)
           else
