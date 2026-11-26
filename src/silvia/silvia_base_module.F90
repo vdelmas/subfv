@@ -614,7 +614,8 @@ contains
     if (allocated(hess_p)) hess_p = 0.0_DOUBLE
     reconstruction_data = prim
     if (order >= 3) reconstruction_data = sol
-    if (order >= 2) call aho_reconstruction(mesh, reconstruction_data, grad, hess, grad_p, hess_p, num_procs, mpi_send_recv)
+    if (order >= 2) call aho_reconstruction(mesh, qpw, reconstruction_data, grad, hess, grad_p, hess_p, &
+      num_procs, mpi_send_recv)
 
     !BJ
 
@@ -1715,8 +1716,9 @@ end subroutine three_wave
   ! aho_reconstruction: Green-Gauss nodal derivatives blended to the cells.
   ! grad is exchanged across MPI ranks before being differentiated again,
   ! since a ghost cell's vertex stencil can be incomplete.
-  subroutine aho_reconstruction(mesh, prim, grad, hess, grad_p, hess_p, num_procs, mpi_send_recv)
+  subroutine aho_reconstruction(mesh, qpw, prim, grad, hess, grad_p, hess_p, num_procs, mpi_send_recv)
     type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(:, :, :), intent(in) :: qpw
     real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: prim
     real(kind=DOUBLE), dimension(5, 3, mesh%n_elems), intent(inout) :: grad
     real(kind=DOUBLE), dimension(:, :, :, :), allocatable, intent(inout) :: hess
@@ -1727,7 +1729,8 @@ end subroutine three_wave
 
     real(kind=DOUBLE), dimension(:, :), allocatable :: grad_flat, hess_flat
     real(kind=DOUBLE), dimension(:, :), allocatable :: grad_p_flat, hess_p_flat
-    integer(kind=ENTIER) :: e, v, dir1, dir2
+    integer(kind=ENTIER) :: e, v, dir1, dir2, iface, iq, n_qp, id
+    logical :: invalid_state
 
     aho_use_green_gauss = .true.
 
@@ -1784,8 +1787,81 @@ end subroutine three_wave
       deallocate(hess_p_flat)
     end if
 
+    if (subface_quadrature_id == SUBFACE_QUAD_SIMPSON) then
+      n_qp = 9
+    else
+      n_qp = 4
+    end if
+    do e = 1, mesh%n_elems
+      invalid_state = .false.
+      if (subface_quad) then
+        do iface = 1, mesh%elem(e)%n_sub_faces
+          id = mesh%elem(e)%sub_face(iface)
+          do iq = 1, n_qp
+            if (.not. positive_reconstruction_at(prim, grad, hess, e, qpw(1:3, iq, id), &
+                mesh%elem(e)%coord)) then
+              invalid_state = .true.
+              exit
+            end if
+          end do
+          if (invalid_state) exit
+        end do
+      else
+        do iface = 1, mesh%elem(e)%n_faces
+          id = mesh%elem(e)%face(iface)
+          if (mesh%face(id)%n_vert /= 4) cycle
+          if (boundary_2d .and. abs(abs(mesh%face(id)%norm(3)) - 1.0_DOUBLE) < 1.0e-6_DOUBLE) cycle
+          do iq = 1, n_qp
+            if (.not. positive_reconstruction_at(prim, grad, hess, e, qpw(1:3, iq, id), &
+                mesh%elem(e)%coord)) then
+              invalid_state = .true.
+              exit
+            end if
+          end do
+          if (invalid_state) exit
+        end do
+      end if
+      if (invalid_state) then
+        grad(:, :, e) = 0.0_DOUBLE
+        if (allocated(hess)) hess(:, :, :, e) = 0.0_DOUBLE
+      end if
+    end do
+
     deallocate(grad_flat)
   end subroutine aho_reconstruction
+
+  logical function positive_reconstruction_at(prim, grad, hess, e, xq, xc) result(is_positive)
+    real(kind=DOUBLE), dimension(:, :), intent(in) :: prim
+    real(kind=DOUBLE), dimension(:, :, :), intent(in) :: grad
+    real(kind=DOUBLE), dimension(:, :, :, :), allocatable, intent(in) :: hess
+    integer(kind=ENTIER), intent(in) :: e
+    real(kind=DOUBLE), dimension(3), intent(in) :: xq, xc
+
+    real(kind=DOUBLE), dimension(3) :: dx
+    real(kind=DOUBLE), dimension(5) :: state
+    integer(kind=ENTIER) :: dir1, dir2
+
+    dx = xq - xc
+    if (order >= 3) then
+      state = prim(:, e) + matmul(grad(:, :, e), dx)
+      if (allocated(hess)) then
+        do dir1 = 1, 3
+          do dir2 = 1, 3
+            state = state + 0.5_DOUBLE * hess(:, dir1, dir2, e) &
+              * (dx(dir1) * dx(dir2) - cell_moment(dir1, dir2, e))
+          end do
+        end do
+      end if
+      if (state(1) <= 0.0_DOUBLE) then
+        is_positive = .false.
+        return
+      end if
+      state = conserv_to_primit(state)
+    else
+      state = prim(:, e) + matmul(grad(:, :, e), dx)
+    end if
+    is_positive = state(1) > 0.0_DOUBLE .and. state(5) > 0.0_DOUBLE
+  end function positive_reconstruction_at
 
   pure function compute_subface_vert(mesh, i) result (coord)
     implicit none
