@@ -104,7 +104,7 @@ contains
       id_sub_elem = mesh%elem(i)%sub_elem(j)
       vol = vol + mesh%sub_elem(id_sub_elem)%volume_conservative
     end do
-  end function compute_elem_volume
+  end function compute_elem_volume_non_planar
 
   pure function compute_elem_centroid(mesh, i) result(centroid)
     implicit none
