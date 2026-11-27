@@ -48,9 +48,9 @@ contains
       mesh%sub_face(i)%area = norm2(mesh%sub_face(i)%norm)
       mesh%sub_face(i)%norm = mesh%sub_face(i)%norm / mesh%sub_face(i)%area
 
-      mesh%sub_face(i)%norm_conservative = compute_subface_norm_nonplanar(mesh, i)
-      mesh%sub_face(i)%area_conservative = norm2(mesh%sub_face(i)%norm_conservative)
-      mesh%sub_face(i)%norm_conservative = mesh%sub_face(i)%norm_conservative / mesh%sub_face(i)%area_conservative
+      mesh%sub_face(i)%norm_gcl = compute_subface_norm_gcl(mesh, i)
+      mesh%sub_face(i)%area_gcl = norm2(mesh%sub_face(i)%norm_gcl)
+      mesh%sub_face(i)%norm_gcl = mesh%sub_face(i)%norm_gcl / mesh%sub_face(i)%area_gcl
     end do
 
     do i=1, mesh%n_faces
@@ -61,11 +61,12 @@ contains
 
     do i=1, mesh%n_sub_elems
       mesh%sub_elem(i)%volume = compute_subelem_volume(mesh, i)
-      mesh%sub_elem(i)%volume_conservative = compute_subelem_volume_nonplanar(mesh, i)
+      mesh%sub_elem(i)%volume_gcl = compute_subelem_volume_gcl(mesh, i)
     end do
 
     do i=1, mesh%n_elems
       mesh%elem(i)%volume = compute_elem_volume(mesh, i)
+      mesh%elem(i)%volume_gcl = compute_elem_volume_gcl(mesh, i)
     end do
 
     if (do_check_) call check_mesh(mesh, me, num_procs)
@@ -90,7 +91,7 @@ contains
     end do
   end function compute_elem_volume
 
-  pure function compute_elem_volume_non_planar(mesh, i) result(vol)
+  pure function compute_elem_volume_gcl(mesh, i) result(vol)
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -102,9 +103,9 @@ contains
     vol = 0.0_DOUBLE
     do j=1, mesh%elem(i)%n_sub_elems
       id_sub_elem = mesh%elem(i)%sub_elem(j)
-      vol = vol + mesh%sub_elem(id_sub_elem)%volume_conservative
+      vol = vol + mesh%sub_elem(id_sub_elem)%volume_gcl
     end do
-  end function compute_elem_volume_non_planar
+  end function compute_elem_volume_gcl
 
   pure function compute_elem_centroid(mesh, i) result(centroid)
     implicit none
@@ -209,7 +210,7 @@ contains
     end do
   end function compute_subelem_volume
 
-  pure function compute_subelem_volume_nonplanar(mesh, i) result(vol)
+  pure function compute_subelem_volume_gcl(mesh, i) result(vol)
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -221,7 +222,8 @@ contains
     real(kind=DOUBLE), dimension(3) :: cf, cp, cpm, cpp, ce
 
     id_elem = mesh%sub_elem(i)%mesh_elem
-    ce = mesh%elem(id_elem)%coord
+    ! ce = mesh%elem(id_elem)%coord
+    ce = mesh%elem(id_elem)%cgeom
 
     vol = 0.0_DOUBLE
     do j=1, mesh%sub_elem(i)%n_sub_faces
@@ -256,7 +258,7 @@ contains
           + (dot_product(cross_product(cp-cf, cpm-cf), cf-ce))/6.0_DOUBLE
       end if
     end do
-  end function compute_subelem_volume_nonplanar
+  end function compute_subelem_volume_gcl
 
   pure function compute_face_norm(mesh, i) result(norm)
     implicit none
@@ -356,7 +358,7 @@ contains
       + cross_product(cp-cf, cpp-cf))
   end function compute_subface_norm
 
-  pure function compute_subface_norm_nonplanar(mesh, i) result(norm)
+  pure function compute_subface_norm_gcl(mesh, i) result(norm)
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -392,7 +394,7 @@ contains
 
     norm = (cross_product(cpm-cf, cp-cf) + cross_product(cp-cf, cpp-cf) &
       + sf/real(n, DOUBLE))/6.0_DOUBLE
-  end function compute_subface_norm_nonplanar
+  end function compute_subface_norm_gcl
 
   subroutine compute_vert_volume(mesh)
     implicit none
