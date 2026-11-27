@@ -41,6 +41,7 @@ program main
     if (mesh%elem(i)%is_ghost) cycle
     n_loc = n_loc + 1
     volume = volume + mesh%elem(i)%volume
+    
   end do
   print '(a,i5,a,i10,a,i10,a,i10)', 'rank ', me, '  vertices ', mesh%n_vert, &
     '  faces ', mesh%n_faces, '  owned cells ', n_loc

@@ -28,6 +28,14 @@ contains
     if (present(do_check)) do_check_ = do_check
 
     do i=1, mesh%n_faces
+      mesh%face(i)%cgeom = compute_face_cgeom(mesh, i)
+    end do
+
+    do i=1, mesh%n_elems
+      mesh%elem(i)%cgeom = compute_elem_cgeom(mesh, i)
+    end do
+
+    do i=1, mesh%n_faces
       mesh%face(i)%coord = compute_face_centroid(mesh, i)
     end do
 
@@ -39,6 +47,10 @@ contains
       mesh%sub_face(i)%norm = compute_subface_norm(mesh, i)
       mesh%sub_face(i)%area = norm2(mesh%sub_face(i)%norm)
       mesh%sub_face(i)%norm = mesh%sub_face(i)%norm / mesh%sub_face(i)%area
+
+      mesh%sub_face(i)%norm_conservative = compute_subface_norm_nonplanar(mesh, i)
+      mesh%sub_face(i)%area_conservative = norm2(mesh%sub_face(i)%norm_conservative)
+      mesh%sub_face(i)%norm_conservative = mesh%sub_face(i)%norm_conservative / mesh%sub_face(i)%area_conservative
     end do
 
     do i=1, mesh%n_faces
@@ -49,6 +61,7 @@ contains
 
     do i=1, mesh%n_sub_elems
       mesh%sub_elem(i)%volume = compute_subelem_volume(mesh, i)
+      mesh%sub_elem(i)%volume_conservative = compute_subelem_volume_nonplanar(mesh, i)
     end do
 
     do i=1, mesh%n_elems
@@ -77,6 +90,22 @@ contains
     end do
   end function compute_elem_volume
 
+  pure function compute_elem_volume_non_planar(mesh, i) result(vol)
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: i
+    real(kind=DOUBLE) :: vol
+
+    integer(kind=ENTIER) :: j, id_sub_elem
+
+    vol = 0.0_DOUBLE
+    do j=1, mesh%elem(i)%n_sub_elems
+      id_sub_elem = mesh%elem(i)%sub_elem(j)
+      vol = vol + mesh%sub_elem(id_sub_elem)%volume_conservative
+    end do
+  end function compute_elem_volume
+
   pure function compute_elem_centroid(mesh, i) result(centroid)
     implicit none
 
@@ -90,7 +119,8 @@ contains
     real(kind=DOUBLE), dimension(3) :: cp, cpp, ce, cf
     real(kind=DOUBLE) :: vol, sum_vol
 
-    ce = compute_elem_cgeom(mesh, i)
+    ! ce = compute_elem_cgeom(mesh, i)
+    ce = mesh%elem(i)%cgeom
     centroid = 0.0_DOUBLE
     sum_vol = 0.0_DOUBLE
     do j=1, mesh%elem(i)%n_faces
@@ -199,7 +229,8 @@ contains
       id_vert = mesh%sub_face(id_sub_face)%mesh_vert
       id_face = mesh%sub_face(id_sub_face)%mesh_face
 
-      cf = compute_face_cgeom(mesh, id_face)
+      ! cf = compute_face_cgeom(mesh, id_face)
+      cf = mesh%face(id_face)%cgeom
       do k=1, mesh%face(id_face)%n_vert
         idv = mesh%face(id_face)%vert(k)
         if( idv == id_vert ) then
@@ -239,7 +270,8 @@ contains
     norm = 0.0_DOUBLE
     do j=1, mesh%face(i)%n_sub_faces
       id_sub_face = mesh%face(i)%sub_face(j)
-      norm = norm + compute_subface_norm(mesh, id_sub_face)
+      ! norm = norm + compute_subface_norm(mesh, id_sub_face)
+      norm = norm + mesh%sub_face(id_sub_face)%norm * mesh%sub_face(id_sub_face)%area
     end do
   end function compute_face_norm
 
@@ -271,7 +303,8 @@ contains
     real(kind=DOUBLE), dimension(3) :: cgeom, cv, cvp, pdv
     real(kind=DOUBLE) :: area, sum_area
 
-    cgeom = compute_face_cgeom(mesh, i)
+    ! cgeom = compute_face_cgeom(mesh, i)
+    cgeom = mesh%face(i)%cgeom
     centroid = 0.0_DOUBLE
     sum_area = 0.0_DOUBLE
     do j=1, mesh%face(i)%n_vert
@@ -338,7 +371,8 @@ contains
     id_vert = mesh%sub_face(i)%mesh_vert
     id_face = mesh%sub_face(i)%mesh_face
     n = mesh%face(id_face)%n_vert
-    cf = compute_face_cgeom(mesh, id_face)
+    ! cf = compute_face_cgeom(mesh, id_face)
+    cf = mesh%face(id_face)%cgeom
 
     sf = 0.0_DOUBLE
     do j=1, n
@@ -396,7 +430,9 @@ contains
       else
         norm = -mesh%face(id_face)%norm
       end if
-      vol = vol + dot_product(mesh%face(id_face)%coord, &
+      !vol = vol + dot_product(mesh%face(id_face)%coord, &
+        !mesh%face(id_face)%area*norm)
+      vol = vol + dot_product(compute_face_cgeom(mesh, id_face), &
         mesh%face(id_face)%area*norm)
     end do
     vol = vol / 3.0_DOUBLE

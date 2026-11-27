@@ -31,7 +31,7 @@ module mesh_module
     integer(kind=ENTIER) :: right_neigh = 0, right_neigh_face = 0
     integer(kind=ENTIER), dimension(:), allocatable :: sub_face, vert
     real(kind=DOUBLE) :: area
-    real(kind=DOUBLE), dimension(3) :: coord, norm
+    real(kind=DOUBLE), dimension(3) :: coord, norm, cgeom
   end type face_type
 
   type :: minimal_face_type
@@ -52,8 +52,8 @@ module mesh_module
     integer(kind=ENTIER) :: id_loc_around_node
     integer(kind=ENTIER) :: left_elem_neigh = 0, right_elem_neigh = 0
     integer(kind=ENTIER) :: left_sub_elem_neigh = 0, right_sub_elem_neigh = 0
-    real(kind=DOUBLE) :: area
-    real(kind=DOUBLE), dimension(3) :: norm
+    real(kind=DOUBLE) :: area, area_conservative
+    real(kind=DOUBLE), dimension(3) :: norm, norm_conservative
   end type sub_face_type
 
   type :: elem_type
@@ -62,7 +62,7 @@ module mesh_module
     integer(kind=ENTIER), dimension(:), allocatable :: vert, face, sub_face, sub_elem
     integer(kind=ENTIER), dimension(:), allocatable :: neigh_by_vert
     real(kind=DOUBLE) :: volume
-    real(kind=DOUBLE), dimension(3) :: coord
+    real(kind=DOUBLE), dimension(3) :: coord, cgeom
     logical :: is_ghost = .FALSE.
   end type elem_type
 
@@ -70,7 +70,7 @@ module mesh_module
     integer(kind=ENTIER) :: id_loc_around_node
     integer(kind=ENTIER) :: mesh_vert, mesh_elem, n_sub_faces
     integer(kind=ENTIER), dimension(:), allocatable :: sub_face
-    real(kind=DOUBLE) :: volume
+    real(kind=DOUBLE) :: volume, volume_conservative
   end type sub_elem_type
 
   type :: mesh_type
