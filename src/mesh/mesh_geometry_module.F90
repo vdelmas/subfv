@@ -7,6 +7,8 @@ module mesh_geometry_module
   private
 
   public :: compute_geometry_mesh
+  public :: get_vert_coords
+  public :: compute_corner_vectors_gcl
   public :: map_cylinder
   public :: odd_even
   public :: project_sol
@@ -23,9 +25,14 @@ contains
 
     integer(kind=ENTIER) :: i, id_sub_elem
     logical :: do_check_
+    ! Vertex coordinates at the start of the time step (t^n), i.e. the
+    ! current mesh%vert(:)%coord, passed explicitly to the GCL corner vectors
+    real(kind=DOUBLE), dimension(:, :), allocatable :: x_n
 
     do_check_ = .true.
     if (present(do_check)) do_check_ = do_check
+
+    x_n = get_vert_coords(mesh)
 
     do i=1, mesh%n_faces
       mesh%face(i)%cgeom = compute_face_cgeom(mesh, i)
@@ -48,7 +55,7 @@ contains
       mesh%sub_face(i)%area = norm2(mesh%sub_face(i)%norm)
       mesh%sub_face(i)%norm = mesh%sub_face(i)%norm / mesh%sub_face(i)%area
 
-      mesh%sub_face(i)%norm_gcl = compute_subface_norm_gcl(mesh, i)
+      mesh%sub_face(i)%norm_gcl = compute_subface_norm_gcl(mesh, i, x_n)
       mesh%sub_face(i)%area_gcl = norm2(mesh%sub_face(i)%norm_gcl)
       mesh%sub_face(i)%norm_gcl = mesh%sub_face(i)%norm_gcl / mesh%sub_face(i)%area_gcl
     end do
@@ -358,11 +365,54 @@ contains
       + cross_product(cp-cf, cpp-cf))
   end function compute_subface_norm
 
-  pure function compute_subface_norm_gcl(mesh, i) result(norm)
+  ! Copy of the vertex coordinates into a plain (3, n_vert) array, the
+  ! layout expected by the GCL routines below (mesh%vert(:)%coord cannot be
+  ! passed directly as a rank-2 array in Fortran).
+  pure function get_vert_coords(mesh) result(x)
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(3, mesh%n_vert) :: x
+
+    integer(kind=ENTIER) :: i
+
+    do i=1, mesh%n_vert
+      x(:, i) = mesh%vert(i)%coord
+    end do
+  end function get_vert_coords
+
+  ! Non-normalized GCL corner vectors C_pcf of every sub-face, for an
+  ! arbitrary set of vertex coordinates x (same topology as mesh). Calling
+  ! it at several instants of a time step and combining the results gives
+  ! the time-averaged corner vectors (e.g. Simpson in 3D, trapezoid in 2D);
+  ! the quadrature itself is left to the caller.
+  pure subroutine compute_corner_vectors_gcl(mesh, x, c)
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(3, mesh%n_vert), intent(in) :: x
+    real(kind=DOUBLE), dimension(3, mesh%n_sub_faces), intent(out) :: c
+
+    integer(kind=ENTIER) :: i
+
+    do i=1, mesh%n_sub_faces
+      c(:, i) = compute_subface_norm_gcl(mesh, i, x)
+    end do
+  end subroutine compute_corner_vectors_gcl
+
+  ! GCL corner vector of sub-face i (vertex p, face f), oriented like the
+  ! face (outward for its left element):
+  !   C_pf = (A_e- + A_e+)/3 + S_f/(3 n_f),
+  ! with A_e-+ the area vectors of the triangles (x_{p-1}, x_p, g_f) and
+  ! (x_p, x_{p+1}, g_f), S_f the face area vector and g_f the vertex average
+  ! of the face. Only the topology is read from mesh; all coordinates,
+  ! g_f included, come from x.
+  pure function compute_subface_norm_gcl(mesh, i, x) result(norm)
     implicit none
 
     type(mesh_type), intent(in) :: mesh
     integer(kind=ENTIER), intent(in) :: i
+    real(kind=DOUBLE), dimension(3, mesh%n_vert), intent(in) :: x
     real(kind=DOUBLE), dimension(3) :: norm
 
     integer(kind=ENTIER) :: id_face, id_vert, n
@@ -373,14 +423,19 @@ contains
     id_vert = mesh%sub_face(i)%mesh_vert
     id_face = mesh%sub_face(i)%mesh_face
     n = mesh%face(id_face)%n_vert
-    ! cf = compute_face_cgeom(mesh, id_face)
-    cf = mesh%face(id_face)%cgeom
+
+    ! Vertex average of the face, same operations as compute_face_cgeom
+    cf = 0.0_DOUBLE
+    do j=1, n
+      cf = cf + x(:, mesh%face(id_face)%vert(j))
+    end do
+    cf = cf / n
 
     sf = 0.0_DOUBLE
     do j=1, n
       jp = 1+mod(j, n)
-      sf = sf + cross_product(mesh%vert(mesh%face(id_face)%vert(j))%coord-cf, &
-        mesh%vert(mesh%face(id_face)%vert(jp))%coord-cf)
+      sf = sf + cross_product(x(:, mesh%face(id_face)%vert(j))-cf, &
+        x(:, mesh%face(id_face)%vert(jp))-cf)
       if( mesh%face(id_face)%vert(j) == id_vert ) k = j
     end do
 
@@ -388,9 +443,9 @@ contains
     jm = 1+mod(k-2+n, n)
     idvp = mesh%face(id_face)%vert(jp)
     idvm = mesh%face(id_face)%vert(jm)
-    cp = mesh%vert(id_vert)%coord
-    cpm = mesh%vert(idvm)%coord
-    cpp = mesh%vert(idvp)%coord
+    cp = x(:, id_vert)
+    cpm = x(:, idvm)
+    cpp = x(:, idvp)
 
     norm = (cross_product(cpm-cf, cp-cf) + cross_product(cp-cf, cpp-cf) &
       + sf/real(n, DOUBLE))/6.0_DOUBLE
