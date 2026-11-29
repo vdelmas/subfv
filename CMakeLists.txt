@@ -245,7 +245,7 @@ add_executable(subfveulerho      src/euler_ho/euler_ho_main.F90)
 add_executable(subfvahotest      src/arbitrary_high_order/arbitrary_high_order_main.F90)
 add_executable(subfvale          src/ale/ale_main.F90)
 add_executable(subfvshockadapt   src/shock_adapt/shock_adapt_main.F90)
-add_executable(subfvpierre       src/pierre/pierre_main.F90)
+add_executable(subfvpierre       src/pierre/pierre_main.F90 src/pierre/gcl_test_cube.F90)
 
 target_link_libraries(subfvns          ns)
 target_link_libraries(subfvshear       ns)
