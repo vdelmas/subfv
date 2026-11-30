@@ -33,6 +33,7 @@ module gcl_test_cube
 
   public :: gcl_error_test_cube
   public :: write_gcl_cube_vtu
+  public :: write_gcl_cube_subfaces_vtu
   public :: print_gcl_error_summary
   public :: n_methods, method_name, t_final
 
@@ -75,8 +76,10 @@ contains
   !   err_total(m)    (V^N - V^0) - dt sum_n sum_p w_p.G_pcf
   !   err_l1/l2/linf  discrete norms of err_step(m, :) (see compute_error_norms)
   ! Optional: every n_write steps (and at the last step) a VTU/PVTU file
-  ! <vtu_prefix>_<i> is written in the current directory; n_write <= 0 (the
-  ! default) writes nothing. vtu_prefix defaults to 'output', as the solvers.
+  ! <vtu_prefix>_<i> (see write_gcl_cube_vtu) and a VTU file
+  ! <vtu_prefix>_subfaces_<i> (see write_gcl_cube_subfaces_vtu) are written in
+  ! the current directory; n_write <= 0 (the default) writes nothing.
+  ! vtu_prefix defaults to 'output', as the solvers.
   subroutine gcl_error_test_cube(mesh, n, err_step, err_total, err_l1, err_l2, err_linf, &
       n_write, vtu_prefix)
     implicit none
@@ -133,6 +136,9 @@ contains
           fln = trim(prefix)//"_"//trim(adjustl(fln))
           call write_gcl_cube_vtu(mesh, trim(fln), nodes_velocities, corner, &
             mesh%elem(1)%volume_gcl - vol_0, err_last, err_cum)
+          write(fln, *) i_vtu
+          fln = trim(prefix)//"_subfaces_"//trim(adjustl(fln))
+          call write_gcl_cube_subfaces_vtu(mesh, trim(fln))
           i_vtu = i_vtu + 1
         end if
       end if
@@ -424,6 +430,109 @@ contains
 
     call close_file_vtu(mesh, filename, fn_vtu, fn_pvtu)
   end subroutine write_gcl_cube_vtu
+
+  ! Sub-faces of the mesh, for visualisation only, in a serial VTU file
+  ! <filename>.vtu (single-rank test). Sub-face (p, f) is the quadrilateral
+  !   (x_p, m_{p,p+1}, g_f, m_{p-1,p}),
+  ! g_f the vertex average of face f (cgeom), m the edge midpoints. It is not
+  ! planar in general: it is made of the two triangles (m_{p-1,p}, x_p, g_f)
+  ! and (x_p, m_{p,p+1}, g_f) sharing the diagonal x_p - g_f, as in
+  ! compute_subface_norm. Each sub-face has its own 4 points (local order
+  ! x_p, m_{p,p+1}, g_f, m_{p-1,p}), so that it can be coloured on its own.
+  ! Cells, told apart by the cell data Kind:
+  !   Kind = 0  the 2 triangles (VTK_TRIANGLE)
+  !   Kind = 1  the 4 sides of the quadrilateral (VTK_LINE)
+  !   Kind = 2  the diagonal x_p - g_f (VTK_LINE)
+  ! Other cell data: SubFaceId, FaceId, NodeId (mesh numbering).
+  subroutine write_gcl_cube_subfaces_vtu(mesh, filename)
+    implicit none
+    type(mesh_type), intent(in) :: mesh
+    character(len=*), intent(in) :: filename
+
+    integer(kind=ENTIER), parameter :: n_cells_per_sub_face = 7
+    integer(kind=ENTIER), dimension(n_cells_per_sub_face), parameter :: &
+      cell_kind = [0, 0, 1, 1, 1, 1, 2], &
+      cell_type = [5, 5, 3, 3, 3, 3, 3], &
+      cell_n_pts = [3, 3, 2, 2, 2, 2, 2]
+    ! Local point indices (0..3) of each cell, padded with -1
+    integer(kind=ENTIER), dimension(3, n_cells_per_sub_face), parameter :: cell_pts = &
+      reshape([3, 0, 2,  0, 1, 2,  0, 1, -1,  1, 2, -1,  2, 3, -1,  3, 0, -1,  0, 2, -1], &
+      [3, n_cells_per_sub_face])
+
+    integer(kind=ENTIER) :: fn, i, j, k, nv, id_face, id_vert, offset
+    real(kind=DOUBLE), dimension(3) :: cp, cpp, cpm
+
+    open(newunit=fn, file=trim(adjustl(filename))//".vtu")
+    write(fn, '(a)') "<VTKFile type='UnstructuredGrid' version='1.0' byte_order='LittleEndian' &
+      &header_type='UInt64'>"
+    write(fn, '(a)') "<UnstructuredGrid>"
+    write(fn, '(a,i0,a,i0,a)') "<Piece NumberOfPoints='", 4*mesh%n_sub_faces, &
+      "' NumberOfCells='", n_cells_per_sub_face*mesh%n_sub_faces, "'>"
+
+    write(fn, '(a)') "<Points>"
+    write(fn, '(a)') "<DataArray type='Float64' Name='Points' NumberOfComponents='3' format='ascii'>"
+    do i = 1, mesh%n_sub_faces
+      id_vert = mesh%sub_face(i)%mesh_vert
+      id_face = mesh%sub_face(i)%mesh_face
+      nv = mesh%face(id_face)%n_vert
+      do j = 1, nv
+        if (mesh%face(id_face)%vert(j) == id_vert) k = j
+      end do
+      cp = mesh%vert(id_vert)%coord
+      cpp = 0.5_DOUBLE*(cp + mesh%vert(mesh%face(id_face)%vert(1 + mod(k, nv)))%coord)
+      cpm = 0.5_DOUBLE*(cp + mesh%vert(mesh%face(id_face)%vert(1 + mod(k - 2 + nv, nv)))%coord)
+      write(fn, '(3es24.15)') cp
+      write(fn, '(3es24.15)') cpp
+      write(fn, '(3es24.15)') mesh%face(id_face)%cgeom
+      write(fn, '(3es24.15)') cpm
+    end do
+    write(fn, '(a)') "</DataArray>"
+    write(fn, '(a)') "</Points>"
+
+    write(fn, '(a)') "<Cells>"
+    write(fn, '(a)') "<DataArray type='Int64' Name='connectivity' format='ascii'>"
+    do i = 1, mesh%n_sub_faces
+      do j = 1, n_cells_per_sub_face
+        write(fn, '(*(i0,1x))') 4*(i - 1) + cell_pts(1:cell_n_pts(j), j)
+      end do
+    end do
+    write(fn, '(a)') "</DataArray>"
+    write(fn, '(a)') "<DataArray type='Int64' Name='offsets' format='ascii'>"
+    offset = 0
+    do i = 1, mesh%n_sub_faces
+      do j = 1, n_cells_per_sub_face
+        offset = offset + cell_n_pts(j)
+        write(fn, '(i0)') offset
+      end do
+    end do
+    write(fn, '(a)') "</DataArray>"
+    write(fn, '(a)') "<DataArray type='UInt8' Name='types' format='ascii'>"
+    write(fn, '(*(i0,1x))') (cell_type, i = 1, mesh%n_sub_faces)
+    write(fn, '(a)') "</DataArray>"
+    write(fn, '(a)') "</Cells>"
+
+    write(fn, '(a)') "<CellData>"
+    write(fn, '(a)') "<DataArray type='Int32' Name='Kind' format='ascii'>"
+    write(fn, '(*(i0,1x))') (cell_kind, i = 1, mesh%n_sub_faces)
+    write(fn, '(a)') "</DataArray>"
+    write(fn, '(a)') "<DataArray type='Int32' Name='SubFaceId' format='ascii'>"
+    write(fn, '(*(i0,1x))') ((i, j = 1, n_cells_per_sub_face), i = 1, mesh%n_sub_faces)
+    write(fn, '(a)') "</DataArray>"
+    write(fn, '(a)') "<DataArray type='Int32' Name='FaceId' format='ascii'>"
+    write(fn, '(*(i0,1x))') ((mesh%sub_face(i)%mesh_face, j = 1, n_cells_per_sub_face), &
+      i = 1, mesh%n_sub_faces)
+    write(fn, '(a)') "</DataArray>"
+    write(fn, '(a)') "<DataArray type='Int32' Name='NodeId' format='ascii'>"
+    write(fn, '(*(i0,1x))') ((mesh%sub_face(i)%mesh_vert, j = 1, n_cells_per_sub_face), &
+      i = 1, mesh%n_sub_faces)
+    write(fn, '(a)') "</DataArray>"
+    write(fn, '(a)') "</CellData>"
+
+    write(fn, '(a)') "</Piece>"
+    write(fn, '(a)') "</UnstructuredGrid>"
+    write(fn, '(a)') "</VTKFile>"
+    close(fn)
+  end subroutine write_gcl_cube_subfaces_vtu
 
   ! One line per method: n, Linf, L1, L2 of the step errors and total error.
   subroutine print_gcl_error_summary(n, err_total, err_l1, err_l2, err_linf)
