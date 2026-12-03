@@ -1530,7 +1530,7 @@ contains
     use mpi_module
     use linear_solver_module, only: lu_solve_inplace_lapack, eye, eye5
     use sparse_csr_linear_module, only: mpi_norm2
-    use ns_global_data_module, only: local_time_step, tmax, ener_theta
+    use ns_global_data_module, only: local_time_step, tmax, ener_theta, diff_dom
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -1547,6 +1547,7 @@ contains
 
     integer(kind=ENTIER) :: i, mpi_ierr, k
     real(kind=DOUBLE) :: omega, omega_i
+    real(kind=DOUBLE), dimension(:), allocatable :: ddx
     integer, save :: n_culprit = 0
     real(kind=DOUBLE), dimension(5) :: new_sol
 
@@ -1573,15 +1574,18 @@ contains
     res = 0.0_DOUBLE
     res_vect = 0.0_DOUBLE
     omega = 1.0_DOUBLE
+    allocate(ddx(mesh%n_elems)); ddx = 0.0_DOUBLE
+    ! pseudo-temps seulement : en pas global le terme fausserait l integration en temps
+    if (allocated(diff_dom) .and. local_time_step) ddx = diff_dom
     do i = 1, mesh%n_elems
       if( .not. mesh%elem(i)%is_ghost ) then
         do k=1, 5
           res_vect(k) = res_vect(k) + rhs(k, i)**2
         end do
         diag(:, :, i) = diag(:, :, i) &
-          + a1*(mesh%elem(i)%volume/dt + sum_lambda(i)/ener_theta)*eye5
+          + a1*(mesh%elem(i)%volume/dt + sum_lambda(i)/ener_theta + ddx(i))*eye5
         rhs(:, i) = rhs(:, i) &
-          + a1*(mesh%elem(i)%volume/dt + sum_lambda(i)/ener_theta)*sol(:, i)
+          + a1*(mesh%elem(i)%volume/dt + sum_lambda(i)/ener_theta + ddx(i))*sol(:, i)
         new_sol = sol(:, i)
         call lu_solve_inplace_lapack(5, diag(:, :, i), new_sol, rhs(:, i))
         delta_sol(:, i) = new_sol - sol(:, i)

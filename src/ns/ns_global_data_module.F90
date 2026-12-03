@@ -9,6 +9,8 @@ module ns_global_data_module
   real(kind=DOUBLE), parameter :: gamma = 1.4_DOUBLE 
   real(kind=DOUBLE), parameter :: Prandtl = 0.71_DOUBLE !Used to deduce kappa
   real(kind=DOUBLE) :: Cv_p = 720.19471_DOUBLE
+  ! terme V/dt ajoute par maille pour que la diffusion point-implicite soit a diagonale dominante
+  real(kind=DOUBLE), dimension(:), allocatable :: diff_dom, diff_dom_mom
 
   !If use_sutherland == FALSE, the given mu_p is used,
   !otherwise mu_p is found through sutherland's law 

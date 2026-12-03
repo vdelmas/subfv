@@ -110,7 +110,7 @@ contains
   end subroutine build_diff_nodal_system
 
   subroutine build_diff_mat_into_global_mat_diag(mesh, diag, rhs, sol, mu_arr)
-    use ns_global_data_module, only: bc_name, bc_type_T, bc_val_T
+    use ns_global_data_module, only: bc_name, bc_type_T, bc_val_T, diff_dom, diff_dom_mom, Cv_p
     use ns_euler_primitives_module, only: temp_u
     use linear_solver_module, only: inv_lapack, &
     matmul3_blas, matvec2_blas, matvec_blas
@@ -129,7 +129,9 @@ contains
     real(kind=DOUBLE), dimension(:), allocatable :: B, SB, theta, blc_1
     real(kind=DOUBLE), dimension(:, :), allocatable :: N, S, S_tilde_T, SNS
     real(kind=DOUBLE), dimension(:, :), allocatable :: mat_P
+    real(kind=DOUBLE), dimension(:), allocatable :: selfc, offc
 
+    allocate(selfc(mesh%n_elems), offc(mesh%n_elems)); selfc = 0.0_DOUBLE; offc = 0.0_DOUBLE
     do id_vert = 1, mesh%n_vert
       if ( .not. mesh%vert(id_vert)%is_ghost ) then
         nsfn = mesh%vert(id_vert)%n_sub_faces_neigh
@@ -169,7 +171,9 @@ contains
             iep = mesh%sub_elem(isep)%mesh_elem
             !call add_block_to_bcsr_thread_safe(mat, iel, iep, -SNS(l,p)*mat_P)
             rhs(5, iel) = rhs(5, iel) + SNS(l, p)*theta(p)
+            if (p /= l) offc(iel) = offc(iel) + abs(SNS(l, p))
           end do
+          selfc(iel) = selfc(iel) + blc_1(l) - SNS(l, l)
           !call add_block_to_bcsr_thread_safe(mat, iel, iel, mat_Q*mat_P*blc_1)
           diag(5, :, iel) = diag(5, :, iel) + (blc_1(l)-SNS(l,l))*mat_P(:, l)
           rhs(5, iel) = rhs(5, iel) &
@@ -181,6 +185,11 @@ contains
         deallocate (N, S, S_tilde_T, B, SNS, SB, theta, mat_P, blc_1)
       end if
     end do
+    ! V/dt manquant pour que le coef propre domine les couplages explicites (dtheta/dE ~ 1/(rho Cv))
+    if (.not. allocated(diff_dom)) allocate(diff_dom(mesh%n_elems))
+    diff_dom = max(0.0_DOUBLE, offc - selfc)/(sol(1, :)*Cv_p)
+    if (allocated(diff_dom_mom)) diff_dom = max(diff_dom, diff_dom_mom)
+    deallocate(selfc, offc)
   end subroutine build_diff_mat_into_global_mat_diag
 
   pure function kappa(mu)

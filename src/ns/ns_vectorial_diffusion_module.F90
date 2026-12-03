@@ -198,6 +198,7 @@ contains
   end subroutine build_momentum_diff_nodal_system
 
   subroutine build_momentum_diff_mat_into_global_mat_diag(mesh, diag, rhs, sol, mu_arr, mu0corr)
+    use ns_global_data_module, only: diff_dom_mom
     use linear_solver_module, &
       only: eye3, tensor_product_3, inv_lapack, matmul3_blas, &
       matmul2_blas, matvec2_blas, matvec_blas
@@ -218,7 +219,11 @@ contains
     real(kind=DOUBLE), dimension(:, :, :), allocatable :: blc_3
     real(kind=DOUBLE), dimension(3, 3) :: Spc, tp
     real(kind=DOUBLE), dimension(3) :: norml, SpcVF, VfmVe
+    real(kind=DOUBLE), dimension(:, :, :), allocatable :: mself
+    real(kind=DOUBLE), dimension(:, :), allocatable :: moff
+    integer(kind=ENTIER) :: r, ii
 
+    allocate(mself(3, 3, mesh%n_elems), moff(3, mesh%n_elems)); mself = 0.0_DOUBLE; moff = 0.0_DOUBLE
     do id_vert = 1, mesh%n_vert
       if( .not. mesh%vert(id_vert)%is_ghost ) then
         nsfn = mesh%vert(id_vert)%n_sub_faces_neigh
@@ -277,6 +282,18 @@ contains
             + SNS_Ve(3*(l-1)+1:3*l) &
             - matmul(SNS(3*(l-1)+1:3*l, 3*(l-1)+1:3*l), Ve(3*(l-1)+1:3*l)) &
             + SB(3*(l-1)+1:3*l)
+          ! travail v.f du bloc propre implicite (v fige), annule a convergence
+          tp = - SNS(3*(l-1)+1:3*l, 3*(l-1)+1:3*l)/sol(1, iel) + blc_3(:, :, l)
+          diag(5, 2:4, iel) = diag(5, 2:4, iel) + matmul(Ve(3*(l-1)+1:3*l), tp)
+          rhs(5, iel) = rhs(5, iel) + dot_product(Ve(3*(l-1)+1:3*l), matmul(tp, sol(2:4, iel)))
+          mself(:, :, iel) = mself(:, :, iel) + tp
+          do p = 1, nsen
+            if (p == l) cycle
+            iep = mesh%sub_elem(mesh%vert(id_vert)%sub_elem_neigh(p))%mesh_elem
+            do r = 1, 3
+              moff(r, iel) = moff(r, iel) + sum(abs(SNS(3*(l-1)+r, 3*(p-1)+1:3*p)))/sol(1, iep)
+            end do
+          end do
         end do
 
         !Add viscous work (Vf = N^{-1}*(S*Ve+B) already computed)
@@ -317,6 +334,16 @@ contains
         deallocate (N, S, SNS, B, S_tilde_T, Ve, Vf, SB, SNS_Ve, blc_3)
       end if
     end do
+    ! V/dt manquant par ligne : diagonale contre hors-diagonale du bloc propre + couplages explicites
+    if (.not. allocated(diff_dom_mom)) allocate(diff_dom_mom(mesh%n_elems))
+    diff_dom_mom = 0.0_DOUBLE
+    do ii = 1, mesh%n_elems
+      do r = 1, 3
+        diff_dom_mom(ii) = max(diff_dom_mom(ii), &
+          moff(r, ii) + sum(abs(mself(r, :, ii))) - abs(mself(r, r, ii)) - mself(r, r, ii))
+      end do
+    end do
+    deallocate(mself, moff)
   end subroutine build_momentum_diff_mat_into_global_mat_diag
 
   subroutine compute_mu(mesh, sol, num_procs, mu_arr, mu0corr)
