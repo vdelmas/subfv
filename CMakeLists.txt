@@ -3,8 +3,29 @@ cmake_minimum_required(VERSION 3.20)
 project(subfv Fortran)
 
 find_package(MPI REQUIRED)
-find_package(BLAS REQUIRED)
-find_package(LAPACK REQUIRED)
+
+# BLAS/LAPACK : OpenBLAS s il est trouve (OPENBLAS_ROOT, environnement, ~/opt/openblas
+# ou LD_LIBRARY_PATH, ex. module Openblas), sinon la BLAS/LAPACK generique du systeme.
+if(NOT OPENBLAS_ROOT)
+  if(DEFINED ENV{OPENBLAS_ROOT})
+    set(OPENBLAS_ROOT "$ENV{OPENBLAS_ROOT}")
+  else()
+    set(OPENBLAS_ROOT "$ENV{HOME}/opt/openblas")
+  endif()
+endif()
+list(APPEND CMAKE_PREFIX_PATH ${OPENBLAS_ROOT})
+set(BLA_VENDOR OpenBLAS)
+find_package(BLAS QUIET)
+find_package(LAPACK QUIET)
+if(BLAS_FOUND AND LAPACK_FOUND)
+  message(STATUS "subfv: BLAS/LAPACK = OpenBLAS (${BLAS_LIBRARIES})")
+else()
+  unset(BLA_VENDOR)
+  find_package(BLAS REQUIRED)
+  find_package(LAPACK REQUIRED)
+  message(WARNING "subfv: OpenBLAS not found (OPENBLAS_ROOT=${OPENBLAS_ROOT}), using the "
+    "generic BLAS/LAPACK (${BLAS_LIBRARIES}): the NS nodal algebra can be 2-4x slower")
+endif()
 
 # ── Core library (partagée par tous les targets) ───────────────────────────────
 add_library(core STATIC
