@@ -120,12 +120,15 @@ program main
     sol_uniform, boundary_2d, &
     n_sol_vtu, second_order, iso_weight_mode, compute_error, grad_weno, grad_gg_corrected, grad_eps_weno, &
     gresho_mach, gamma_uniform, vac_vortex, vac_wave, dt_at_step_start, dt_n_iter, trace_every, time_scheme, grad_weight_v, &
-    wall_mode, grad_eps_vol, vp_gcorr
+    wall_mode, grad_eps_vol, vp_gcorr, geom_nonplanar
 
   call MPI_INIT(mpi_ierr)
   call MPI_COMM_SIZE(MPI_COMM_WORLD, num_procs, mpi_ierr)
   call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
 
+  ! GCL exacte sur faces gauches : mesure sur sedov 3D hexa, le residu passe de
+  ! dt a dt^2 avec les normales de sous-face. Mettre .false. pour l'ancienne geometrie.
+  geom_nonplanar = .true.
   open(newunit=fn, file="input_data.f")
   read(unit=fn, nml=INPUT_PARAM)
   close(fn)

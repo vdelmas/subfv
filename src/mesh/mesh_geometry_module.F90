@@ -12,6 +12,10 @@ module mesh_geometry_module
   public :: project_sol
   public :: project_sol_box
   public :: mpi_project_sol_box
+
+  ! Geometrie GCL-exacte sur faces gauches : normales de coin = dV/dx_p et
+  ! volume en eventail depuis la moyenne des sommets. Voir test/lagrange_sedov_3d_hex.
+  logical, public :: geom_nonplanar = .false.
 contains
   subroutine compute_geometry_mesh(mesh, use_sub_entities, b2d, me, num_procs, do_check)
     implicit none
@@ -36,7 +40,11 @@ contains
     end do
 
     do i=1, mesh%n_sub_faces
-      mesh%sub_face(i)%norm = compute_subface_norm(mesh, i)
+      if (geom_nonplanar) then
+        mesh%sub_face(i)%norm = compute_subface_norm_nonplanar(mesh, i)
+      else
+        mesh%sub_face(i)%norm = compute_subface_norm(mesh, i)
+      end if
       mesh%sub_face(i)%area = norm2(mesh%sub_face(i)%norm)
       mesh%sub_face(i)%norm = mesh%sub_face(i)%norm / mesh%sub_face(i)%area
     end do
@@ -48,7 +56,11 @@ contains
     end do
 
     do i=1, mesh%n_sub_elems
-      mesh%sub_elem(i)%volume = compute_subelem_volume(mesh, i)
+      if (geom_nonplanar) then
+        mesh%sub_elem(i)%volume = compute_subelem_volume_nonplanar(mesh, i)
+      else
+        mesh%sub_elem(i)%volume = compute_subelem_volume(mesh, i)
+      end if
     end do
 
     do i=1, mesh%n_elems
@@ -239,7 +251,11 @@ contains
     norm = 0.0_DOUBLE
     do j=1, mesh%face(i)%n_sub_faces
       id_sub_face = mesh%face(i)%sub_face(j)
-      norm = norm + compute_subface_norm(mesh, id_sub_face)
+      if (geom_nonplanar) then
+        norm = norm + compute_subface_norm_nonplanar(mesh, id_sub_face)
+      else
+        norm = norm + compute_subface_norm(mesh, id_sub_face)
+      end if
     end do
   end function compute_face_norm
 
@@ -385,10 +401,13 @@ contains
     logical :: ok
 
     integer(kind=ENTIER) :: j, id_face
-    real(kind=DOUBLE) :: vol
+    real(kind=DOUBLE) :: vol, vol_abs, t, area_tot, diam
     real(kind=DOUBLE), dimension(3) :: norm
 
     vol = 0.0_DOUBLE
+    vol_abs = 0.0_DOUBLE
+    area_tot = 0.0_DOUBLE
+    diam = 0.0_DOUBLE
     do j=1, mesh%elem(i)%n_faces
       id_face = mesh%elem(i)%face(j)
       if( mesh%face(id_face)%left_neigh == i ) then
@@ -396,14 +415,18 @@ contains
       else
         norm = -mesh%face(id_face)%norm
       end if
-      vol = vol + dot_product(mesh%face(id_face)%coord, &
-        mesh%face(id_face)%area*norm)
+      t = dot_product(mesh%face(id_face)%coord, mesh%face(id_face)%area*norm)
+      vol = vol + t
+      vol_abs = vol_abs + abs(t)
+      area_tot = area_tot + mesh%face(id_face)%area
+      diam = max(diam, 2.0_DOUBLE*norm2(mesh%face(id_face)%coord - mesh%elem(i)%coord))
     end do
     vol = vol / 3.0_DOUBLE
 
-    ok = abs(mesh%elem(i)%volume - vol) < 1e-14_DOUBLE
+    ! tolerance relative : annulation sum|c_f.n_f A_f| + diametre*aire (arrondi des mailles tres etirees)
+    ok = abs(mesh%elem(i)%volume - vol) < 1e-12_DOUBLE*(vol_abs/3.0_DOUBLE + diam*area_tot)
     if( .not. ok ) print*, "check_mesh_elem_volume", &
-      abs(mesh%elem(i)%volume - vol)
+      abs(mesh%elem(i)%volume - vol), mesh%elem(i)%volume, mesh%elem(i)%coord
   end function check_mesh_elem_volume
 
   function check_mesh_elem_closed(mesh, i) result(ok)
@@ -414,9 +437,11 @@ contains
     logical :: ok
 
     integer(kind=ENTIER) :: j, id_face
+    real(kind=DOUBLE) :: area_tot
     real(kind=DOUBLE), dimension(3) :: norm, norm_tot
 
     norm_tot = 0.0_DOUBLE
+    area_tot = 0.0_DOUBLE
     do j=1, mesh%elem(i)%n_faces
       id_face = mesh%elem(i)%face(j)
       if( mesh%face(id_face)%left_neigh == i ) then
@@ -425,9 +450,11 @@ contains
         norm = -mesh%face(id_face)%norm
       end if
       norm_tot = norm_tot + mesh%face(id_face)%area * norm
+      area_tot = area_tot + mesh%face(id_face)%area
     end do
 
-    ok = norm2(norm_tot) < 1e-14_DOUBLE
+    ! tolerance relative a l aire totale de la maille
+    ok = norm2(norm_tot) < 1e-12_DOUBLE*area_tot
     if( .not. ok ) print*, "check_mesh_elem_closed", &
       norm2(norm_tot)
   end function check_mesh_elem_closed
@@ -440,9 +467,11 @@ contains
     logical :: ok
 
     integer(kind=ENTIER) :: j, id_face, k, id_sub_face
+    real(kind=DOUBLE) :: area_tot
     real(kind=DOUBLE), dimension(3) :: norm, norm_tot
 
     norm_tot = 0.0_DOUBLE
+    area_tot = 0.0_DOUBLE
     do j=1, mesh%elem(i)%n_faces
       id_face = mesh%elem(i)%face(j)
       do k=1, mesh%face(id_face)%n_sub_faces
@@ -453,10 +482,12 @@ contains
           norm = -mesh%sub_face(id_sub_face)%norm
         end if
         norm_tot = norm_tot + mesh%sub_face(id_sub_face)%area * norm
+        area_tot = area_tot + mesh%sub_face(id_sub_face)%area
       end do
     end do
 
-    ok = norm2(norm_tot) < 1e-14_DOUBLE
+    ! tolerance relative a l aire totale des sous-faces
+    ok = norm2(norm_tot) < 1e-12_DOUBLE*area_tot
     if( .not. ok ) print*, "check_mesh_elem_subface_closed", &
       norm2(norm_tot)
   end function check_mesh_elem_subface_closed

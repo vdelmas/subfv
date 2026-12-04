@@ -2130,7 +2130,7 @@ contains
         idl   = mesh%face(id_f)%left_neigh
         idr   = mesh%face(id_f)%right_neigh
         area  = mesh%sub_face(id_sf)%area
-        nrm   = mesh%face(id_f)%norm
+        nrm   = mesh%sub_face(id_sf)%norm
         pl    = pressure(sol(:, idl), gamma_arr(idl))
         vl    = dot_product(sol(2:4, idl), nrm)
         lam_l = sqrt(max(0.0_DOUBLE, gamma_arr(idl)*pl*sol(1, idl)))/sol(1, idl)
@@ -2195,7 +2195,7 @@ contains
         id_f  = mesh%sub_face(id_sf)%mesh_face
         idl   = mesh%face(id_f)%left_neigh
         idr   = mesh%face(id_f)%right_neigh
-        nrm   = mesh%face(id_f)%norm
+        nrm   = mesh%sub_face(id_sf)%norm
         pl    = pressure(sol(:, idl), gamma_arr(idl))
         ul    = norm2(sol(2:4, idl))
         lam_l = sqrt(max(0.0_DOUBLE, gamma_arr(idl)*pl*sol(1, idl)))/sol(1, idl)
@@ -2259,7 +2259,7 @@ contains
         idl   = mesh%face(id_f)%left_neigh
         idr   = mesh%face(id_f)%right_neigh
         area  = mesh%sub_face(id_sf)%area
-        v_et  = dot_product(vn(:, i), mesh%face(id_f)%norm)
+        v_et  = dot_product(vn(:, i), mesh%sub_face(id_sf)%norm)
         kap_cell_floor(idl) = kap_cell_floor(idl) + area*v_et
         if (idr > 0) kap_cell_floor(idr) = kap_cell_floor(idr) - area*v_et
       end do
@@ -2662,9 +2662,9 @@ contains
           id_sf = mesh%sub_elem(k)%sub_face(j)
           id_f  = mesh%sub_face(id_sf)%mesh_face
           if (mesh%face(id_f)%left_neigh == ic) then
-            Npc = Npc + mesh%sub_face(id_sf)%area*mesh%face(id_f)%norm
+            Npc = Npc + mesh%sub_face(id_sf)%area*mesh%sub_face(id_sf)%norm
           else
-            Npc = Npc - mesh%sub_face(id_sf)%area*mesh%face(id_f)%norm
+            Npc = Npc - mesh%sub_face(id_sf)%area*mesh%sub_face(id_sf)%norm
           end if
         end do
         xx = mesh%elem(ic)%coord(1); yy = mesh%elem(ic)%coord(2)
@@ -2817,7 +2817,7 @@ contains
         idl   = mesh%face(id_f)%left_neigh
         idr   = mesh%face(id_f)%right_neigh
         area  = mesh%sub_face(id_sf)%area
-        nrm   = mesh%face(id_f)%norm
+        nrm   = mesh%sub_face(id_sf)%norm
         lse   = mesh%sub_face(id_sf)%left_sub_elem_neigh
         if (lse <= 0) cycle
         pl    = pressure(sol(:, idl), gamma_arr(idl))
@@ -2987,7 +2987,7 @@ contains
         idl   = mesh%face(id_f)%left_neigh
         idr   = mesh%face(id_f)%right_neigh
         area  = mesh%sub_face(id_sf)%area
-        nrm   = mesh%face(id_f)%norm
+        nrm   = mesh%sub_face(id_sf)%norm
         lse   = mesh%sub_face(id_sf)%left_sub_elem_neigh
         if (lse <= 0) cycle
         v_et  = dot_product(vp_i, nrm)
@@ -3182,7 +3182,7 @@ contains
         idl   = mesh%face(id_f)%left_neigh
         idr   = mesh%face(id_f)%right_neigh
         area  = mesh%sub_face(id_sf)%area
-        v_et  = dot_product(vp(:, i), mesh%face(id_f)%norm)
+        v_et  = dot_product(vp(:, i), mesh%sub_face(id_sf)%norm)
         vdot(idl) = vdot(idl) + area*v_et
         if (idr > 0) vdot(idr) = vdot(idr) - area*v_et
       end do
@@ -3227,7 +3227,7 @@ contains
         idl   = mesh%face(id_f)%left_neigh
         idr   = mesh%face(id_f)%right_neigh
         area  = mesh%sub_face(id_sf)%area
-        nrm   = mesh%face(id_f)%norm
+        nrm   = mesh%sub_face(id_sf)%norm
         v_et  = dot_product(vp(:, i), nrm)
 
         pl    = pressure(sol(:, idl), gamma_arr(idl))
@@ -4451,7 +4451,7 @@ contains
       gl = gamma_arr(idl)
       sol_lr(:, 1, j) = sol(:, idl)
       pl = pressure(sol_lr(:, 1, j), gl)
-      vl = dot_product(sol_lr(2:4, 1, j), mesh%face(id_face)%norm)
+      vl = dot_product(sol_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm)
 
       ! kappa par COIN : on le prend sur la SOUS-MAILLE de la sous-face, pas par
       ! un tableau indice au noeud. Sur une sous-face periodique le sous-element
@@ -4469,23 +4469,23 @@ contains
         al   = sqrt(gl * pl * taul)
         dx = mesh%vert(i_vert)%coord - mesh%elem(idl)%coord
         pl = pl + dot_product(grad_p(:, idl), dx) - 0.5_DOUBLE*rec_dt_fac*dt*al**2/taul*div_v(idl)
-        vl = vl + dot_product(matmul(grad_v(:,:,idl), dx), mesh%face(id_face)%norm) &
-                - 0.5_DOUBLE*rec_dt_fac*dt*taul*dot_product(grad_p(:, idl), mesh%face(id_face)%norm)
+        vl = vl + dot_product(matmul(grad_v(:,:,idl), dx), mesh%sub_face(id_sub_face)%norm) &
+                - 0.5_DOUBLE*rec_dt_fac*dt*taul*dot_product(grad_p(:, idl), mesh%sub_face(id_sub_face)%norm)
       end if
 
       if (idr > 0) then
         gr = gamma_arr(idr)
         sol_lr(:, 2, j) = sol(:, idr)
         pr = pressure(sol_lr(:, 2, j), gr)
-        vr = dot_product(sol_lr(2:4, 2, j), mesh%face(id_face)%norm)
+        vr = dot_product(sol_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
 
         if (second_order) then
           taur = sol_lr(1, 2, j)
           ar   = sqrt(gr * pr * taur)
           dx = mesh%vert(i_vert)%coord - mesh%elem(idr)%coord
           pr = pr + dot_product(grad_p(:, idr), dx) - 0.5_DOUBLE*rec_dt_fac*dt*ar**2/taur*div_v(idr)
-          vr = vr + dot_product(matmul(grad_v(:,:,idr), dx), mesh%face(id_face)%norm) &
-                  - 0.5_DOUBLE*rec_dt_fac*dt*taur*dot_product(grad_p(:, idr), mesh%face(id_face)%norm)
+          vr = vr + dot_product(matmul(grad_v(:,:,idr), dx), mesh%sub_face(id_sub_face)%norm) &
+                  - 0.5_DOUBLE*rec_dt_fac*dt*taur*dot_product(grad_p(:, idr), mesh%sub_face(id_sub_face)%norm)
         end if
 
         ! lambda = l'impedance de la matrice de coin M_pc. EUCCLHYD (Maire et al.,
@@ -4614,17 +4614,17 @@ contains
           ! retrouve exactement v_bar de vp.
           Mp = Mp + mesh%sub_face(id_sub_face)%area &
             * (kl(j)*tm(j)*lambda(1,j) + kr(j)*tm(j)*lambda(2,j)) &
-            * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+            * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
           Rp = Rp + mesh%sub_face(id_sub_face)%area &
             * ((kl(j)*tm(j)*lambda(1,j)*vl + kr(j)*tm(j)*lambda(2,j)*vr) &
-               - (1.0_DOUBLE - th)*(pr - pl)) * mesh%face(id_face)%norm
+               - (1.0_DOUBLE - th)*(pr - pl)) * mesh%sub_face(id_sub_face)%norm
         end if
       else
         if (b2d .and. abs(mesh%face(id_face)%norm(3)) > 1e-8_DOUBLE) then
           lambda(1, j) = sqrt(gl*pl*sol_lr(1,1,j))/sol_lr(1,1,j)
           if (.not. vp_is_imposed_i) then
             Mp = Mp + mesh%sub_face(id_sub_face)%area*2*kl(j)*lambda(1,j) &
-              * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+              * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
           end if
         else if (idr < 0 .and. trim(bc_type(-idr)) == 'pressure') then
           ! Etat fantome rho_r = rho_l, v_r.n = v_l.n, p_r = p_bc ; meme fermeture qu'une face interieure.
@@ -4641,9 +4641,9 @@ contains
           end if
           if (.not. vp_is_imposed_i) then
             Mp = Mp + mesh%sub_face(id_sub_face)%area*kl(j)*(lambda(1,j) + lambda(2,j)) &
-              * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+              * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
             Rp = Rp + mesh%sub_face(id_sub_face)%area &
-              * (kl(j)*(lambda(1,j)*vl + lambda(2,j)*vr) - (pr - pl)) * mesh%face(id_face)%norm
+              * (kl(j)*(lambda(1,j)*vl + lambda(2,j)*vr) - (pr - pl)) * mesh%sub_face(id_sub_face)%norm
           end if
         else
           lambda(1, j) = sqrt(gl*pl*sol_lr(1,1,j))/sol_lr(1,1,j)
@@ -4667,27 +4667,27 @@ contains
           end if
           if (.not. vp_is_imposed_i) then
             if (.not. have_first_wall_norm) then
-              first_wall_norm = mesh%face(id_face)%norm
+              first_wall_norm = mesh%sub_face(id_sub_face)%norm
               have_first_wall_norm = .true.
             else
-              cross_z = first_wall_norm(1)*mesh%face(id_face)%norm(2) &
-                      - first_wall_norm(2)*mesh%face(id_face)%norm(1)
+              cross_z = first_wall_norm(1)*mesh%sub_face(id_sub_face)%norm(2) &
+                      - first_wall_norm(2)*mesh%sub_face(id_sub_face)%norm(1)
               if (abs(cross_z) > 1.0e-8_DOUBLE) is_corner = .true.
             end if
-            Bp = Bp + mesh%sub_face(id_sub_face)%area * mesh%face(id_face)%norm
+            Bp = Bp + mesh%sub_face(id_sub_face)%area * mesh%sub_face(id_sub_face)%norm
             Mp = Mp + mesh%sub_face(id_sub_face)%area*kl(j)*tm(j)*lambda(1,j) &
-              * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+              * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
             ! la part theta*p_p des sous-faces de paroi ne s'annule PAS (somme(A n)
             ! = Bp y est non nul) : elle est ajoutee en bloc apres le calcul de p_p.
             if (pi_face) then
               ! etat miroir : p_bar_f = p_l, donc beta (p_bar - p_c) s'annule et
               ! la paroi retrouve exactement le traitement de vp.
               Rp = Rp + mesh%sub_face(id_sub_face)%area &
-                * (pl + kl(j)*tm(j)*lambda(1,j)*vl) * mesh%face(id_face)%norm
+                * (pl + kl(j)*tm(j)*lambda(1,j)*vl) * mesh%sub_face(id_sub_face)%norm
             else
               Rp = Rp + mesh%sub_face(id_sub_face)%area &
                 * ((1.0_DOUBLE - th)*pl + kl(j)*tm(j)*lambda(1,j)*vl) &
-                * mesh%face(id_face)%norm
+                * mesh%sub_face(id_sub_face)%norm
             end if
           end if
         end if
@@ -4881,16 +4881,16 @@ contains
       lse_loc = mesh%sub_elem(lse)%id_loc_around_node
       gl = gamma_arr(idl)
 
-      v_et = dot_product(vp_i, mesh%face(id_face)%norm)
-      vl = dot_product(sol_lr(2:4, 1, j), mesh%face(id_face)%norm)
+      v_et = dot_product(vp_i, mesh%sub_face(id_sub_face)%norm)
+      vl = dot_product(sol_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm)
       pl = pressure(sol_lr(:, 1, j), gl)
       if (second_order) then
         taul = sol_lr(1, 1, j)
         al   = sqrt(gl * pl * taul)
         dx = mesh%vert(i_vert)%coord - mesh%elem(idl)%coord
         pl = pl + dot_product(grad_p(:, idl), dx) - 0.5_DOUBLE*rec_dt_fac*dt*al**2/taul*div_v(idl)
-        vl = vl + dot_product(matmul(grad_v(:,:,idl), dx), mesh%face(id_face)%norm) &
-                - 0.5_DOUBLE*rec_dt_fac*dt*taul*dot_product(grad_p(:, idl), mesh%face(id_face)%norm)
+        vl = vl + dot_product(matmul(grad_v(:,:,idl), dx), mesh%sub_face(id_sub_face)%norm) &
+                - 0.5_DOUBLE*rec_dt_fac*dt*taul*dot_product(grad_p(:, idl), mesh%sub_face(id_sub_face)%norm)
       end if
       if (pi_fbw .or. pi_mdiv) then
         ! lambda_w par maille, alimente par le D_p et le Du du NOEUD.
@@ -4904,7 +4904,7 @@ contains
           ! `vr` de la routine n'est affecte que PLUS BAS dans la boucle, apres le
           ! flux : le lire ici donnerait la valeur de la sous-face PRECEDENTE. On
           ! calcule donc la vitesse normale du cote droit dans sa propre variable.
-          fbw_vr = dot_product(sol_lr(2:4, 2, j), mesh%face(id_face)%norm)
+          fbw_vr = dot_product(sol_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
         else
           ! etat miroir d'une sous-face de bord
           zfr = pl; epsd = epsc; zfd = zfl; fbw_vr = -vl
@@ -5130,7 +5130,7 @@ contains
         pih_sq_step   = pih_sq_step &
           + tm(j)*mesh%sub_face(id_sub_face)%area*lambda(1, j)*d_c**2
         pih_free_step = pih_free_step + th*mesh%sub_face(id_sub_face)%area*(pl - pp_h)*d_c
-        res_h = res_h + mesh%sub_face(id_sub_face)%area*pl_et*mesh%face(id_face)%norm
+        res_h = res_h + mesh%sub_face(id_sub_face)%area*pl_et*mesh%sub_face(id_sub_face)%norm
       end if
 
       if (md_watch) then
@@ -5161,7 +5161,7 @@ contains
         ! contribution y est dynamiquement inerte, pas compensee.
         if (.not. (b2d .and. abs(mesh%face(id_face)%norm(3)) > 1.0e-8_DOUBLE)) &
           res_h = res_h + mesh%sub_face(id_sub_face)%area*pl_et &
-                * mesh%face(id_face)%norm
+                * mesh%sub_face(id_sub_face)%norm
       end if
       if (diag_divratio) then
         dr_vdot(idl) = dr_vdot(idl) + mesh%sub_face(id_sub_face)%area*v_et
@@ -5171,7 +5171,7 @@ contains
           dr_vdot(idr) = dr_vdot(idr) - mesh%sub_face(id_sub_face)%area*v_et
           dr_sq_delta = dr_sq_delta &
             + lambda(2, j)*mesh%sub_face(id_sub_face)%area &
-              *(dot_product(sol_lr(2:4, 2, j), mesh%face(id_face)%norm) - v_et)**2
+              *(dot_product(sol_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm) - v_et)**2
         end if
       end if
       if (pi_mp) then
@@ -5183,7 +5183,7 @@ contains
         end if
       end if
       flux(1)   = -v_et
-      flux(2:4) = pl_et * mesh%face(id_face)%norm
+      flux(2:4) = pl_et * mesh%sub_face(id_sub_face)%norm
       flux(5)   = pl_et * v_et
       if (pi_fbw) then
         ! Flux d'energie = MILIEU PUR de l'intervalle de positivite, bornes
@@ -5198,20 +5198,20 @@ contains
       if (mesh%sub_elem(lse)%mesh_vert == i_vert) then
         rhs(:, lse_loc) = rhs(:, lse_loc) - mesh%sub_face(id_sub_face)%area/mass(idl) * flux
         call fdiag_add(idl, mesh%sub_face(id_sub_face)%area, pl_et, &
-                       mesh%face(id_face)%norm, mesh%face(id_face)%right_neigh)
+                       mesh%sub_face(id_sub_face)%norm, mesh%face(id_face)%right_neigh)
       end if
 
       if (idr > 0) then
         gr = gamma_arr(idr)
-        vr = dot_product(sol_lr(2:4, 2, j), mesh%face(id_face)%norm)
+        vr = dot_product(sol_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
         pr = pressure(sol_lr(:, 2, j), gr)
         if (second_order) then
           taur = sol_lr(1, 2, j)
           ar   = sqrt(gr * pr * taur)
           dx = mesh%vert(i_vert)%coord - mesh%elem(idr)%coord
           pr = pr + dot_product(grad_p(:, idr), dx) - 0.5_DOUBLE*rec_dt_fac*dt*ar**2/taur*div_v(idr)
-          vr = vr + dot_product(matmul(grad_v(:,:,idr), dx), mesh%face(id_face)%norm) &
-                  - 0.5_DOUBLE*rec_dt_fac*dt*taur*dot_product(grad_p(:, idr), mesh%face(id_face)%norm)
+          vr = vr + dot_product(matmul(grad_v(:,:,idr), dx), mesh%sub_face(id_sub_face)%norm) &
+                  - 0.5_DOUBLE*rec_dt_fac*dt*taur*dot_product(grad_p(:, idr), mesh%sub_face(id_sub_face)%norm)
         end if
         if (pi_fbd .or. pi_fbw .or. pi_mp) then
           pr_et = pl_et            ! meme Pi des deux cotes
@@ -5227,7 +5227,7 @@ contains
           pih_sq_step   = pih_sq_step &
             + tm(j)*mesh%sub_face(id_sub_face)%area*lambda(2, j)*d_c**2
           pih_free_step = pih_free_step + th*mesh%sub_face(id_sub_face)%area*(pr - pp_h)*d_c
-          res_h = res_h - mesh%sub_face(id_sub_face)%area*pr_et*mesh%face(id_face)%norm
+          res_h = res_h - mesh%sub_face(id_sub_face)%area*pr_et*mesh%sub_face(id_sub_face)%norm
         end if
         if (md_watch) then
           ! delta_r = (u_p - v_r).n_r avec n_r = -n
@@ -5247,10 +5247,10 @@ contains
           end if
           if (.not. (b2d .and. abs(mesh%face(id_face)%norm(3)) > 1.0e-8_DOUBLE)) &
             res_h = res_h - mesh%sub_face(id_sub_face)%area*pr_et &
-                  * mesh%face(id_face)%norm
+                  * mesh%sub_face(id_sub_face)%norm
         end if
         flux(1)   = -v_et
-        flux(2:4) = pr_et * mesh%face(id_face)%norm
+        flux(2:4) = pr_et * mesh%sub_face(id_sub_face)%norm
         flux(5)   = pr_et * v_et
         ! meme valeur des deux cotes : le flux d'energie est UNIQUE par sous-face
         if (pi_fbw) flux(5) = fbw_f5
@@ -5260,7 +5260,7 @@ contains
           rse_loc = mesh%sub_elem(rse)%id_loc_around_node
           rhs(:, rse_loc) = rhs(:, rse_loc) + mesh%sub_face(id_sub_face)%area/mass(idr) * flux
           call fdiag_add(idr, mesh%sub_face(id_sub_face)%area, pr_et, &
-                         -mesh%face(id_face)%norm, mesh%face(id_face)%left_neigh)
+                         -mesh%sub_face(id_sub_face)%norm, mesh%face(id_face)%left_neigh)
         end if
         end if
       end if
@@ -5667,7 +5667,7 @@ contains
         gl = gamma_arr(idl)
         sol_lr(:, 1, j) = sol(:, idl)
         pl = pressure(sol_lr(:, 1, j), gl)
-        vl = dot_product(sol_lr(2:4, 1, j), mesh%face(id_face)%norm)
+        vl = dot_product(sol_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm)
         ! The nodal system is the discrete adjoint of the ACTUAL sub-face flux.
         ! The classic (multipoint) part of that flux carries the factor
         ! A_j * w_pcf(j); the (1-w_pcf) face-flux part cancels between left and
@@ -5680,7 +5680,7 @@ contains
           gr = gamma_arr(idr)
           sol_lr(:, 2, j) = sol(:, idr)
           pr = pressure(sol_lr(:, 2, j), gr)
-          vr = dot_product(sol_lr(2:4, 2, j), mesh%face(id_face)%norm)
+          vr = dot_product(sol_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
 
           lambda(1, j) = max(sqrt(gl*pl*sol_lr(1, 1, j))/sol_lr(1, 1, j), &
             sqrt(max(0.0_DOUBLE, pr-pl)/sol_lr(1, 1, j)), &
@@ -5693,9 +5693,9 @@ contains
             v_bar = (lambda(1, j)*vl + lambda(2, j)*vr - (pr - pl)) &
               /(lambda(2, j) + lambda(1, j))
             Mp = Mp + aw*(lambda(1,j)+lambda(2,j)) &
-              * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+              * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
             Rp = Rp + aw*(lambda(1,j)+lambda(2,j)) &
-              *mesh%face(id_face)%norm*v_bar
+              *mesh%sub_face(id_sub_face)%norm*v_bar
           end if
 
         else
@@ -5703,7 +5703,7 @@ contains
             lambda(1, j) = sqrt(gl*pl*sol_lr(1, 1, j))/sol_lr(1, 1, j)
             if (.not. vp_is_imposed(i)) then
               Mp = Mp + aw*2*lambda(1,j) &
-                * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+                * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
             end if
           else if (idr < 0 .and. trim(bc_type(-idr)) == 'pressure') then
             ! Etat fantome p_r = p_bc, v_r = v_l, tau_r = tau_l : on prend les DEUX lambda,
@@ -5721,27 +5721,27 @@ contains
             end if
             if (.not. vp_is_imposed(i)) then
               Mp = Mp + aw*(lambda(1,j)+lambda(2,j)) &
-                * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+                * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
               Rp = Rp + aw &
                 *((lambda(1,j)+lambda(2,j))*vl + pl - bc_val(1, -idr)) &
-                *mesh%face(id_face)%norm
+                *mesh%sub_face(id_sub_face)%norm
             end if
           else
             lambda(1, j) = sqrt(gl*pl*sol_lr(1, 1, j))/sol_lr(1, 1, j)
             if (.not. vp_is_imposed(i)) then
               if (.not. have_first_wall_norm) then
-                first_wall_norm = mesh%face(id_face)%norm
+                first_wall_norm = mesh%sub_face(id_sub_face)%norm
                 have_first_wall_norm = .true.
               else
-                cross_z = first_wall_norm(1)*mesh%face(id_face)%norm(2) &
-                        - first_wall_norm(2)*mesh%face(id_face)%norm(1)
+                cross_z = first_wall_norm(1)*mesh%sub_face(id_sub_face)%norm(2) &
+                        - first_wall_norm(2)*mesh%sub_face(id_sub_face)%norm(1)
                 if (abs(cross_z) > 1.0e-8_DOUBLE) is_corner = .true.
               end if
-              Bp = Bp + aw*mesh%face(id_face)%norm
+              Bp = Bp + aw*mesh%sub_face(id_sub_face)%norm
               Mp = Mp + aw*lambda(1,j) &
-                * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+                * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
               Rp = Rp + aw*(pl + lambda(1,j)*vl) &
-                *mesh%face(id_face)%norm
+                *mesh%sub_face(id_sub_face)%norm
             end if
           end if
         end if
@@ -5767,8 +5767,8 @@ contains
         idr = mesh%face(id_face)%right_neigh
         gl = gamma_arr(idl)
 
-        v_et = dot_product(vp(:, i), mesh%face(id_face)%norm)
-        vl = dot_product(sol_lr(2:4, 1, j), mesh%face(id_face)%norm)
+        v_et = dot_product(vp(:, i), mesh%sub_face(id_sub_face)%norm)
+        vl = dot_product(sol_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm)
         pl = pressure(sol_lr(:, 1, j), gl)
         pl_et = pl - lambda(1, j)*(v_et - vl)
 
@@ -5781,7 +5781,7 @@ contains
             abs(mesh%face(id_face)%norm(3)) > 1e-8_DOUBLE) ) then
           wj = w_pcf(j)
           gr = gamma_arr(idr)
-          vr = dot_product(sol_lr(2:4, 2, j), mesh%face(id_face)%norm)
+          vr = dot_product(sol_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
           pr = pressure(sol_lr(:, 2, j), gr)
           tau_l = sol_lr(1, 1, j)
           tau_r = sol_lr(1, 2, j)
@@ -5792,13 +5792,13 @@ contains
           v_f = 0.5_DOUBLE*(vl + vr) - (pr - pl)/(2.0_DOUBLE*rho_m*a_m)
           p_f = 0.5_DOUBLE*(pl + pr) - 0.5_DOUBLE*rho_m*a_m*(vr - vl)
           flux_f(1)   = -v_f
-          flux_f(2:4) = p_f*mesh%face(id_face)%norm
+          flux_f(2:4) = p_f*mesh%sub_face(id_sub_face)%norm
           flux_f(5)   = p_f*v_f
         end if
 
         ! left cell
         flux_c(1)   = -v_et
-        flux_c(2:4) = pl_et*mesh%face(id_face)%norm
+        flux_c(2:4) = pl_et*mesh%sub_face(id_sub_face)%norm
         flux_c(5)   = pl_et*v_et
         flux = wj*flux_c + (1.0_DOUBLE - wj)*flux_f
         do var=1, 5
@@ -5808,11 +5808,11 @@ contains
 
         if( idr > 0 ) then
           gr = gamma_arr(idr)
-          vr = dot_product(sol_lr(2:4, 2, j), mesh%face(id_face)%norm)
+          vr = dot_product(sol_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
           pr = pressure(sol_lr(:, 2, j), gr)
           pr_et = pr + lambda(2, j)*(v_et - vr)
           flux_c(1)   = -v_et
-          flux_c(2:4) = pr_et*mesh%face(id_face)%norm
+          flux_c(2:4) = pr_et*mesh%sub_face(id_sub_face)%norm
           flux_c(5)   = pr_et*v_et
           flux = wj*flux_c + (1.0_DOUBLE - wj)*flux_f
           do var=1, 5
@@ -5889,10 +5889,10 @@ contains
         idl = mesh%face(id_face)%left_neigh
         idr = mesh%face(id_face)%right_neigh
 
-        v_et = dot_product(vp(:, i), mesh%face(id_face)%norm)
+        v_et = dot_product(vp(:, i), mesh%sub_face(id_sub_face)%norm)
 
         flux(1)   = -v_et
-        flux(2:4) = pp*mesh%face(id_face)%norm
+        flux(2:4) = pp*mesh%sub_face(id_sub_face)%norm
         flux(5)   = pp*v_et
         do var=1, 5
           rhs(var, idl) = rhs(var, idl) &
@@ -5901,7 +5901,7 @@ contains
 
         if( idr > 0 ) then
           flux(1)   = -v_et
-          flux(2:4) = pp*mesh%face(id_face)%norm
+          flux(2:4) = pp*mesh%sub_face(id_sub_face)%norm
           flux(5)   = pp*v_et
           do var=1, 5
             rhs(var, idr) = rhs(var, idr) &
@@ -6249,16 +6249,16 @@ contains
         gl = gamma_arr(idl)
         taul = sol(1, idl)
         pl = pressure(sol(:, idl), gl)
-        vl = dot_product(sol(2:4, idl), mesh%face(id_face)%norm)
-        if (second_order) call grp_half_step(mesh, idl, i, mesh%face(id_face)%norm, &
+        vl = dot_product(sol(2:4, idl), mesh%sub_face(id_sub_face)%norm)
+        if (second_order) call grp_half_step(mesh, idl, i, mesh%sub_face(id_sub_face)%norm, &
           dt, taul, gl, grad_v, grad_p, div_v, pl, vl)
 
         if (idr > 0) then
           gr = gamma_arr(idr)
           taur = sol(1, idr)
           pr = pressure(sol(:, idr), gr)
-          vr = dot_product(sol(2:4, idr), mesh%face(id_face)%norm)
-          if (second_order) call grp_half_step(mesh, idr, i, mesh%face(id_face)%norm, &
+          vr = dot_product(sol(2:4, idr), mesh%sub_face(id_sub_face)%norm)
+          if (second_order) call grp_half_step(mesh, idr, i, mesh%sub_face(id_sub_face)%norm, &
             dt, taur, gr, grad_v, grad_p, div_v, pr, vr)
 
           lam_l = max(sqrt(gl*pl*taul)/taul, &
@@ -6272,14 +6272,14 @@ contains
           if (.not. vp_is_imposed(i)) then
             v_bar = (lam_l*vl + lam_r*vr - (pr - pl))/(lam_l + lam_r)
             Mp = Mp + area*(lam_l + lam_r) &
-              * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
-            Rp = Rp + area*(lam_l + lam_r)*mesh%face(id_face)%norm*v_bar
+              * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
+            Rp = Rp + area*(lam_l + lam_r)*mesh%sub_face(id_sub_face)%norm*v_bar
             if (vp_gcorr) then
               ! Sp = somme A (p_l - p_r) n  : la part de pression de Rp.
               ! Gp = somme A n (x) (x_r - x_l)  : purement geometrique.
-              Sp = Sp + area*(pl - pr)*mesh%face(id_face)%norm
+              Sp = Sp + area*(pl - pr)*mesh%sub_face(id_sub_face)%norm
               dxc = mesh%elem(idr)%coord - mesh%elem(idl)%coord
-              Gp = Gp + area*tensor_product(mesh%face(id_face)%norm, dxc)
+              Gp = Gp + area*tensor_product(mesh%sub_face(id_sub_face)%norm, dxc)
             end if
           end if
         else
@@ -6288,7 +6288,7 @@ contains
           if (.not. vp_is_imposed(i)) then
             if (is_zface) then
               Mp = Mp + area*2.0_DOUBLE*lam_l &
-                * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+                * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
             else if (idr < 0 .and. trim(bc_type(-idr)) == 'pressure') then
               ! Etat fantome p_r = p_bc, v_r = v_l, tau_r = tau_l : on prend les DEUX lambda,
               ! comme le flux (lambda_r differe de lambda_l des que p_bc differe de p_l).
@@ -6300,22 +6300,22 @@ contains
                   sqrt(max(0.0_DOUBLE, pl - bc_val(1,-idr))/taul))
               end if
               Mp = Mp + area*(lam_l + lam_r) &
-                * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+                * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
               Rp = Rp + area*((lam_l + lam_r)*vl + pl - bc_val(1,-idr)) &
-                *mesh%face(id_face)%norm
+                *mesh%sub_face(id_sub_face)%norm
             else
               if (.not. have_first_wall_norm) then
-                first_wall_norm = mesh%face(id_face)%norm
+                first_wall_norm = mesh%sub_face(id_sub_face)%norm
                 have_first_wall_norm = .true.
               else
-                cross_z = first_wall_norm(1)*mesh%face(id_face)%norm(2) &
-                        - first_wall_norm(2)*mesh%face(id_face)%norm(1)
+                cross_z = first_wall_norm(1)*mesh%sub_face(id_sub_face)%norm(2) &
+                        - first_wall_norm(2)*mesh%sub_face(id_sub_face)%norm(1)
                 if (abs(cross_z) > 1.0e-8_DOUBLE) is_corner = .true.
               end if
-              Bp = Bp + area*mesh%face(id_face)%norm
+              Bp = Bp + area*mesh%sub_face(id_sub_face)%norm
               Mp = Mp + area*lam_l &
-                * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
-              Rp = Rp + area*(pl + lam_l*vl)*mesh%face(id_face)%norm
+                * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
+              Rp = Rp + area*(pl + lam_l*vl)*mesh%sub_face(id_sub_face)%norm
             end if
           end if
         end if
@@ -6379,16 +6379,16 @@ contains
         gl = gamma_arr(idl)
         taul = sol(1, idl)
         pl = pressure(sol(:, idl), gl)
-        vl = dot_product(sol(2:4, idl), mesh%face(id_face)%norm)
-        if (second_order) call grp_half_step(mesh, idl, i, mesh%face(id_face)%norm, &
+        vl = dot_product(sol(2:4, idl), mesh%sub_face(id_sub_face)%norm)
+        if (second_order) call grp_half_step(mesh, idl, i, mesh%sub_face(id_sub_face)%norm, &
           dt, taul, gl, grad_v, grad_p, div_v, pl, vl)
 
         if (idr > 0) then
           gr = gamma_arr(idr)
           taur = sol(1, idr)
           pr = pressure(sol(:, idr), gr)
-          vr = dot_product(sol(2:4, idr), mesh%face(id_face)%norm)
-          if (second_order) call grp_half_step(mesh, idr, i, mesh%face(id_face)%norm, &
+          vr = dot_product(sol(2:4, idr), mesh%sub_face(id_sub_face)%norm)
+          if (second_order) call grp_half_step(mesh, idr, i, mesh%sub_face(id_sub_face)%norm, &
             dt, taur, gr, grad_v, grad_p, div_v, pr, vr)
         else
           ! Boundary: build the MIRROR ghost state and then use the very same
@@ -6401,7 +6401,7 @@ contains
           if (idr < 0) then
             if (-idr <= n_bc) then
               if (trim(bc_type(-idr)) == 'piston') then
-                v_target = dot_product(bc_val(2:4, -idr), mesh%face(id_face)%norm)
+                v_target = dot_product(bc_val(2:4, -idr), mesh%sub_face(id_sub_face)%norm)
               end if
             end if
           end if
@@ -6442,15 +6442,15 @@ contains
           id_face = mesh%sub_face(id_sub_face)%mesh_face
           idl = mesh%face(id_face)%left_neigh
           idr = mesh%face(id_face)%right_neigh
-          v_et = dot_product(vp(:, i), mesh%face(id_face)%norm)
+          v_et = dot_product(vp(:, i), mesh%sub_face(id_sub_face)%norm)
           gl = gamma_arr(idl); taul = sol(1, idl)
           pl = pressure(sol(:, idl), gl)
-          vl = dot_product(sol(2:4, idl), mesh%face(id_face)%norm)
+          vl = dot_product(sol(2:4, idl), mesh%sub_face(id_sub_face)%norm)
           eps_l = sol(5, idl) - 0.5_DOUBLE*dot_product(sol(2:4, idl), sol(2:4, idl))
           if (idr > 0) then
             gr = gamma_arr(idr); taur = sol(1, idr)
             pr = pressure(sol(:, idr), gr)
-            vr = dot_product(sol(2:4, idr), mesh%face(id_face)%norm)
+            vr = dot_product(sol(2:4, idr), mesh%sub_face(id_sub_face)%norm)
             eps_r = sol(5, idr) - 0.5_DOUBLE*dot_product(sol(2:4, idr), sol(2:4, idr))
           else
             gr = gl; taur = taul; pr = pl; vr = -vl; eps_r = eps_l
@@ -6501,16 +6501,16 @@ contains
           gl = gamma_arr(idl)
           taul = sol(1, idl)
           pl = pressure(sol(:, idl), gl)
-          vl = dot_product(sol(2:4, idl), mesh%face(id_face)%norm)
-          if (second_order) call grp_half_step(mesh, idl, i, mesh%face(id_face)%norm, &
+          vl = dot_product(sol(2:4, idl), mesh%sub_face(id_sub_face)%norm)
+          if (second_order) call grp_half_step(mesh, idl, i, mesh%sub_face(id_sub_face)%norm, &
             dt, taul, gl, grad_v, grad_p, div_v, pl, vl)
 
           if (idr > 0) then
             gr = gamma_arr(idr)
             taur = sol(1, idr)
             pr = pressure(sol(:, idr), gr)
-            vr = dot_product(sol(2:4, idr), mesh%face(id_face)%norm)
-            if (second_order) call grp_half_step(mesh, idr, i, mesh%face(id_face)%norm, &
+            vr = dot_product(sol(2:4, idr), mesh%sub_face(id_sub_face)%norm)
+            if (second_order) call grp_half_step(mesh, idr, i, mesh%sub_face(id_sub_face)%norm, &
               dt, taur, gr, grad_v, grad_p, div_v, pr, vr)
           else
             ! meme etat miroir que la passe de pression
@@ -6518,7 +6518,7 @@ contains
             if (idr < 0) then
               if (-idr <= n_bc) then
                 if (trim(bc_type(-idr)) == 'piston') then
-                  v_target = dot_product(bc_val(2:4, -idr), mesh%face(id_face)%norm)
+                  v_target = dot_product(bc_val(2:4, -idr), mesh%sub_face(id_sub_face)%norm)
                 end if
               end if
             end if
@@ -6539,7 +6539,7 @@ contains
           ! repos) et ppvp serait identiquement nul quelle que soit la ponderation
           ! -- le souffle ne fournirait aucun travail et le schema ne demarrerait
           ! pas. C'est aussi ce que dit le nom : ppvp = pp * vp.
-          v_node = dot_product(vp(:, i), mesh%face(id_face)%norm)
+          v_node = dot_product(vp(:, i), mesh%sub_face(id_sub_face)%norm)
           ql = pl*v_node
           qr = pr*v_node
           if (trim(ppvp_jump_mode) == 'dp') then
@@ -6582,18 +6582,18 @@ contains
           idl = mesh%face(id_face)%left_neigh
           idr = mesh%face(id_face)%right_neigh
           area = mesh%sub_face(id_sub_face)%area
-          v_et = dot_product(vp(:, i), mesh%face(id_face)%norm)
+          v_et = dot_product(vp(:, i), mesh%sub_face(id_sub_face)%norm)
 
           gl = gamma_arr(idl)
           taul = sol(1, idl)
           pl = pressure(sol(:, idl), gl)
-          vl = dot_product(sol(2:4, idl), mesh%face(id_face)%norm)
+          vl = dot_product(sol(2:4, idl), mesh%sub_face(id_sub_face)%norm)
           eps_l = sol(5, idl) - 0.5_DOUBLE*dot_product(sol(2:4, idl), sol(2:4, idl))
           if (idr > 0) then
             gr = gamma_arr(idr)
             taur = sol(1, idr)
             pr = pressure(sol(:, idr), gr)
-            vr = dot_product(sol(2:4, idr), mesh%face(id_face)%norm)
+            vr = dot_product(sol(2:4, idr), mesh%sub_face(id_sub_face)%norm)
             eps_r = sol(5, idr) - 0.5_DOUBLE*dot_product(sol(2:4, idr), sol(2:4, idr))
             E_r_s = sol(5, idr)
           else
@@ -6610,7 +6610,7 @@ contains
           end if
 
           if (pvp_pos_sv) then
-            ! vl et vr sont tous deux projetes sur mesh%face(id_face)%norm, qui est
+            ! vl et vr sont tous deux projetes sur mesh%sub_face(id_sub_face)%norm, qui est
             ! la normale sortante de idl : c'est exactement la convention de la
             ! construction (un seul n, celui de c). Sur une sous-face de BORD, l'etat
             ! miroir donne eps_r = eps_l et vr = -vl, donc Phi_bas = -Phi_haut :
@@ -6835,10 +6835,10 @@ contains
               h_f = norm2(mesh%elem(idr)%coord - mesh%elem(idl)%coord)
             else
               h_f = 2.0_DOUBLE*abs(dot_product(mesh%vert(i)%coord &
-                    - mesh%elem(idl)%coord, mesh%face(id_face)%norm))
+                    - mesh%elem(idl)%coord, mesh%sub_face(id_sub_face)%norm))
             end if
             mu_v = pos_w_alpha*0.5_DOUBLE*(lam_l + lam_r)*h_f
-            tau_n = 2.0_DOUBLE*mu_v*matmul(D_t, mesh%face(id_face)%norm)
+            tau_n = 2.0_DOUBLE*mu_v*matmul(D_t, mesh%sub_face(id_sub_face)%norm)
             t_f = pp*v_et + dot_product(tau_n, vp(:, i))
           case default; t_f = pp*v_et
           end select
@@ -6912,14 +6912,14 @@ contains
             if (mesh%face(id_face)%right_neigh <= 0) cycle
             idl = mesh%face(id_face)%left_neigh
             idr = mesh%face(id_face)%right_neigh
-            v_et = dot_product(vp(:, i), mesh%face(id_face)%norm)
+            v_et = dot_product(vp(:, i), mesh%sub_face(id_sub_face)%norm)
             gl = gamma_arr(idl); taul = sol(1, idl)
             pl = pressure(sol(:, idl), gl)
-            vl = dot_product(sol(2:4, idl), mesh%face(id_face)%norm)
+            vl = dot_product(sol(2:4, idl), mesh%sub_face(id_sub_face)%norm)
             eps_l = sol(5, idl) - 0.5_DOUBLE*dot_product(sol(2:4, idl), sol(2:4, idl))
             gr = gamma_arr(idr); taur = sol(1, idr)
             pr = pressure(sol(:, idr), gr)
-            vr = dot_product(sol(2:4, idr), mesh%face(id_face)%norm)
+            vr = dot_product(sol(2:4, idr), mesh%sub_face(id_sub_face)%norm)
             eps_r = sol(5, idr) - 0.5_DOUBLE*dot_product(sol(2:4, idr), sol(2:4, idr))
             lam_l = max(sqrt(max(0.0_DOUBLE, gl*pl*taul))/taul, &
               sqrt(max(0.0_DOUBLE, pr-pl)/taul), -(vr-vl)/taul)
@@ -6958,19 +6958,19 @@ contains
         idl = mesh%face(id_face)%left_neigh
         idr = mesh%face(id_face)%right_neigh
 
-        v_et = dot_product(vp(:, i), mesh%face(id_face)%norm)
+        v_et = dot_product(vp(:, i), mesh%sub_face(id_sub_face)%norm)
 
         if (diag_entropy) then
           ! contribution de cette sous-face aux deux mailles. La normale sortante
           ! est +n pour idl et -n pour idr, d'ou le changement de signe.
-          call add_entropy_diag(mesh, idl, id_face, &
+          call add_entropy_diag(mesh, idl, id_sub_face, &
             mesh%sub_face(id_sub_face)%area, 1.0_DOUBLE, vp(:, i), sol, gamma_arr, pp)
-          if (idr > 0) call add_entropy_diag(mesh, idr, id_face, &
+          if (idr > 0) call add_entropy_diag(mesh, idr, id_sub_face, &
             mesh%sub_face(id_sub_face)%area, -1.0_DOUBLE, vp(:, i), sol, gamma_arr, pp)
         end if
 
         flux(1)   = -v_et
-        flux(2:4) = pp*mesh%face(id_face)%norm
+        flux(2:4) = pp*mesh%sub_face(id_sub_face)%norm
         if (use_ppvp) then
           if (ppvp_nodal_average) then
             flux(5) = ppvp
@@ -6994,15 +6994,15 @@ contains
           gl = gamma_arr(idl)
           taul = sol(1, idl)
           pl = pressure(sol(:, idl), gl)
-          vl = dot_product(sol(2:4, idl), mesh%face(id_face)%norm)
-          if (second_order) call grp_half_step(mesh, idl, i, mesh%face(id_face)%norm, &
+          vl = dot_product(sol(2:4, idl), mesh%sub_face(id_sub_face)%norm)
+          if (second_order) call grp_half_step(mesh, idl, i, mesh%sub_face(id_sub_face)%norm, &
             dt, taul, gl, grad_v, grad_p, div_v, pl, vl)
           if (idr > 0) then
             gr = gamma_arr(idr)
             taur = sol(1, idr)
             pr = pressure(sol(:, idr), gr)
-            vr = dot_product(sol(2:4, idr), mesh%face(id_face)%norm)
-            if (second_order) call grp_half_step(mesh, idr, i, mesh%face(id_face)%norm, &
+            vr = dot_product(sol(2:4, idr), mesh%sub_face(id_sub_face)%norm)
+            if (second_order) call grp_half_step(mesh, idr, i, mesh%sub_face(id_sub_face)%norm, &
               dt, taur, gr, grad_v, grad_p, div_v, pr, vr)
           else
             ! meme etat miroir que la passe nodale : un seul cote, pas de voisin.
@@ -7093,10 +7093,10 @@ contains
 
   ! Contribution d'une sous-face a la production d'entropie de la maille ic.
   ! sgn = +1 si la normale stockee est sortante pour ic, -1 sinon.
-  subroutine add_entropy_diag(mesh, ic, id_face, area, sgn, u_p, sol, gamma_arr, pp)
+  subroutine add_entropy_diag(mesh, ic, id_sub_face, area, sgn, u_p, sol, gamma_arr, pp)
     implicit none
     type(mesh_type), intent(in) :: mesh
-    integer(kind=ENTIER), intent(in) :: ic, id_face
+    integer(kind=ENTIER), intent(in) :: ic, id_sub_face
     real(kind=DOUBLE), intent(in) :: area, sgn, pp
     real(kind=DOUBLE), dimension(3), intent(in) :: u_p
     real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
@@ -7104,7 +7104,7 @@ contains
     real(kind=DOUBLE), dimension(3) :: nout
     real(kind=DOUBLE) :: pc, tauc, lamc, du
 
-    nout = sgn*mesh%face(id_face)%norm
+    nout = sgn*mesh%sub_face(id_sub_face)%norm
     pc   = pressure(sol(:, ic), gamma_arr(ic))
     tauc = sol(1, ic)
     lamc = sqrt(max(0.0_DOUBLE, gamma_arr(ic)*pc*tauc))/tauc
@@ -7244,16 +7244,16 @@ contains
         gl = gamma_arr(idl)
         taul = sol(1, idl)
         pl = pressure(sol(:, idl), gl)
-        vl = dot_product(sol(2:4, idl), mesh%face(id_face)%norm)
-        if (second_order) call grp_half_step(mesh, idl, i, mesh%face(id_face)%norm, &
+        vl = dot_product(sol(2:4, idl), mesh%sub_face(id_sub_face)%norm)
+        if (second_order) call grp_half_step(mesh, idl, i, mesh%sub_face(id_sub_face)%norm, &
           dt, taul, gl, grad_v, grad_p, div_v, pl, vl)
 
         if (idr > 0) then
           gr = gamma_arr(idr)
           taur = sol(1, idr)
           pr = pressure(sol(:, idr), gr)
-          vr = dot_product(sol(2:4, idr), mesh%face(id_face)%norm)
-          if (second_order) call grp_half_step(mesh, idr, i, mesh%face(id_face)%norm, &
+          vr = dot_product(sol(2:4, idr), mesh%sub_face(id_sub_face)%norm)
+          if (second_order) call grp_half_step(mesh, idr, i, mesh%sub_face(id_sub_face)%norm, &
             dt, taur, gr, grad_v, grad_p, div_v, pr, vr)
 
           lam_l = max(sqrt(gl*pl*taul)/taul, &
@@ -7264,8 +7264,8 @@ contains
           if (.not. vp_is_imposed(i)) then
             v_bar = (lam_l*vl + lam_r*vr - (pr - pl))/(lam_l + lam_r)
             Mp = Mp + area*(lam_l + lam_r) &
-              * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
-            Rp = Rp + area*(lam_l + lam_r)*mesh%face(id_face)%norm*v_bar
+              * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
+            Rp = Rp + area*(lam_l + lam_r)*mesh%sub_face(id_sub_face)%norm*v_bar
           end if
         else
           lam_l = sqrt(gl*pl*taul)/taul
@@ -7273,7 +7273,7 @@ contains
           if (.not. vp_is_imposed(i)) then
             if (is_zface) then
               Mp = Mp + area*2.0_DOUBLE*lam_l &
-                * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+                * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
             else if (idr < 0 .and. trim(bc_type(-idr)) == 'pressure') then
               ! Etat fantome p_r = p_bc, v_r = v_l, tau_r = tau_l : on prend les DEUX lambda,
               ! comme le flux (lambda_r differe de lambda_l des que p_bc differe de p_l).
@@ -7285,22 +7285,22 @@ contains
                   sqrt(max(0.0_DOUBLE, pl - bc_val(1,-idr))/taul))
               end if
               Mp = Mp + area*(lam_l + lam_r) &
-                * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
+                * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
               Rp = Rp + area*((lam_l + lam_r)*vl + pl - bc_val(1,-idr)) &
-                *mesh%face(id_face)%norm
+                *mesh%sub_face(id_sub_face)%norm
             else
               if (.not. have_first_wall_norm) then
-                first_wall_norm = mesh%face(id_face)%norm
+                first_wall_norm = mesh%sub_face(id_sub_face)%norm
                 have_first_wall_norm = .true.
               else
-                cross_z = first_wall_norm(1)*mesh%face(id_face)%norm(2) &
-                        - first_wall_norm(2)*mesh%face(id_face)%norm(1)
+                cross_z = first_wall_norm(1)*mesh%sub_face(id_sub_face)%norm(2) &
+                        - first_wall_norm(2)*mesh%sub_face(id_sub_face)%norm(1)
                 if (abs(cross_z) > 1.0e-8_DOUBLE) is_corner = .true.
               end if
-              Bp = Bp + area*mesh%face(id_face)%norm
+              Bp = Bp + area*mesh%sub_face(id_sub_face)%norm
               Mp = Mp + area*lam_l &
-                * tensor_product(mesh%face(id_face)%norm, mesh%face(id_face)%norm)
-              Rp = Rp + area*(pl + lam_l*vl)*mesh%face(id_face)%norm
+                * tensor_product(mesh%sub_face(id_sub_face)%norm, mesh%sub_face(id_sub_face)%norm)
+              Rp = Rp + area*(pl + lam_l*vl)*mesh%sub_face(id_sub_face)%norm
             end if
           end if
         end if
@@ -7342,21 +7342,21 @@ contains
           if (pi_bord_psw .and. mesh%face(id_face)%right_neigh <= 0) cycle
           gl = gamma_arr(idl); taul = sol(1, idl)
           pl = pressure(sol(:, idl), gl)
-          vl = dot_product(sol(2:4, idl), mesh%face(id_face)%norm)
-          if (second_order) call grp_half_step(mesh, idl, i, mesh%face(id_face)%norm, &
+          vl = dot_product(sol(2:4, idl), mesh%sub_face(id_sub_face)%norm)
+          if (second_order) call grp_half_step(mesh, idl, i, mesh%sub_face(id_sub_face)%norm, &
             dt, taul, gl, grad_v, grad_p, div_v, pl, vl)
           if (idr > 0) then
             gr = gamma_arr(idr); taur = sol(1, idr)
             pr = pressure(sol(:, idr), gr)
-            vr = dot_product(sol(2:4, idr), mesh%face(id_face)%norm)
-            if (second_order) call grp_half_step(mesh, idr, i, mesh%face(id_face)%norm, &
+            vr = dot_product(sol(2:4, idr), mesh%sub_face(id_sub_face)%norm)
+            if (second_order) call grp_half_step(mesh, idr, i, mesh%sub_face(id_sub_face)%norm, &
               dt, taur, gr, grad_v, grad_p, div_v, pr, vr)
           else
             v_target = 0.0_DOUBLE
             if (idr < 0) then
               if (-idr <= n_bc) then
                 if (trim(bc_type(-idr)) == 'piston') &
-                  v_target = dot_product(bc_val(2:4, -idr), mesh%face(id_face)%norm)
+                  v_target = dot_product(bc_val(2:4, -idr), mesh%sub_face(id_sub_face)%norm)
               end if
             end if
             gr = gl; taur = taul; pr = pl
@@ -7445,7 +7445,7 @@ contains
         id_face = mesh%sub_face(id_sub_face)%mesh_face
         idl = mesh%face(id_face)%left_neigh
         idr = mesh%face(id_face)%right_neigh
-        v_et = dot_product(vp(:, i), mesh%face(id_face)%norm)
+        v_et = dot_product(vp(:, i), mesh%sub_face(id_sub_face)%norm)
 
         ! Les faces z (boundary_2d) sont exclues, exactement comme dans
         ! nodal_energy. C'est indispensable et pas cosmetique : le flux d'energie
@@ -7462,30 +7462,30 @@ contains
         if (idr > 0) then
           if (second_order) then
             pl = pressure(sol(:, idl), gamma_arr(idl))
-            vl = dot_product(sol(2:4, idl), mesh%face(id_face)%norm)
+            vl = dot_product(sol(2:4, idl), mesh%sub_face(id_sub_face)%norm)
             pr = pressure(sol(:, idr), gamma_arr(idr))
-            vr = dot_product(sol(2:4, idr), mesh%face(id_face)%norm)
-            call grp_half_step(mesh, idl, i, mesh%face(id_face)%norm, dt, &
+            vr = dot_product(sol(2:4, idr), mesh%sub_face(id_sub_face)%norm)
+            call grp_half_step(mesh, idl, i, mesh%sub_face(id_sub_face)%norm, dt, &
               sol(1, idl), gamma_arr(idl), grad_v, grad_p, div_v, pl, vl)
-            call grp_half_step(mesh, idr, i, mesh%face(id_face)%norm, dt, &
+            call grp_half_step(mesh, idr, i, mesh%sub_face(id_sub_face)%norm, dt, &
               sol(1, idr), gamma_arr(idr), grad_v, grad_p, div_v, pr, vr)
             if (pi_pp_ep) then
               call rs_vp_ep(sol(:, idl), sol(:, idr), gamma_arr(idl), gamma_arr(idr), &
-                mesh%face(id_face)%norm, v_et, ep_node(i), flux_l, flux_r, &
+                mesh%sub_face(id_sub_face)%norm, v_et, ep_node(i), flux_l, flux_r, &
                 pl, vl, pr, vr, pp_nodal=pp_ep)
             else
               call rs_vp_ep(sol(:, idl), sol(:, idr), gamma_arr(idl), gamma_arr(idr), &
-                mesh%face(id_face)%norm, v_et, ep_node(i), flux_l, flux_r, &
+                mesh%sub_face(id_sub_face)%norm, v_et, ep_node(i), flux_l, flux_r, &
                 pl, vl, pr, vr)
             end if
           else
             if (pi_pp_ep) then
               call rs_vp_ep(sol(:, idl), sol(:, idr), gamma_arr(idl), gamma_arr(idr), &
-                mesh%face(id_face)%norm, v_et, ep_node(i), flux_l, flux_r, &
+                mesh%sub_face(id_sub_face)%norm, v_et, ep_node(i), flux_l, flux_r, &
                 pp_nodal=pp_ep)
             else
               call rs_vp_ep(sol(:, idl), sol(:, idr), gamma_arr(idl), gamma_arr(idr), &
-                mesh%face(id_face)%norm, v_et, ep_node(i), flux_l, flux_r)
+                mesh%sub_face(id_sub_face)%norm, v_et, ep_node(i), flux_l, flux_r)
             end if
           end if
         else
@@ -7494,19 +7494,19 @@ contains
           if (idr < 0) then
             if (-idr <= n_bc) then
               if (trim(bc_type(-idr)) == 'piston') then
-                v_target = dot_product(bc_val(2:4, -idr), mesh%face(id_face)%norm)
+                v_target = dot_product(bc_val(2:4, -idr), mesh%sub_face(id_sub_face)%norm)
               end if
             end if
           end if
           if (pi_pp_ep) then
             call rs_vp_ep(sol(:, idl), mirror_state(sol(:, idl), &
-              mesh%face(id_face)%norm, v_target), gamma_arr(idl), gamma_arr(idl), &
-              mesh%face(id_face)%norm, v_et, ep_node(i), flux_l, flux_r, &
+              mesh%sub_face(id_sub_face)%norm, v_target), gamma_arr(idl), gamma_arr(idl), &
+              mesh%sub_face(id_sub_face)%norm, v_et, ep_node(i), flux_l, flux_r, &
               pp_nodal=pp_ep, bord=.true.)
           else
             call rs_vp_ep(sol(:, idl), mirror_state(sol(:, idl), &
-              mesh%face(id_face)%norm, v_target), gamma_arr(idl), gamma_arr(idl), &
-              mesh%face(id_face)%norm, v_et, ep_node(i), flux_l, flux_r, &
+              mesh%sub_face(id_sub_face)%norm, v_target), gamma_arr(idl), gamma_arr(idl), &
+              mesh%sub_face(id_sub_face)%norm, v_et, ep_node(i), flux_l, flux_r, &
               bord=.true.)
           end if
         end if
@@ -7606,24 +7606,24 @@ contains
         if (idr < 0) then
           if (-idr <= n_bc) then
             if (trim(bc_type(-idr)) == 'piston') &
-              v_target = dot_product(bc_val(2:4, -idr), mesh%face(id_face)%norm)
+              v_target = dot_product(bc_val(2:4, -idr), mesh%sub_face(id_sub_face)%norm)
           end if
         end if
-        solr = mirror_state(sol(:, idl), mesh%face(id_face)%norm, v_target)
+        solr = mirror_state(sol(:, idl), mesh%sub_face(id_sub_face)%norm, v_target)
         gr = gl
       end if
       taur = solr(1)
       pr = pressure(solr, gr)
-      vl = dot_product(sol(2:4, idl), mesh%face(id_face)%norm)
-      vr = dot_product(solr(2:4), mesh%face(id_face)%norm)
+      vl = dot_product(sol(2:4, idl), mesh%sub_face(id_sub_face)%norm)
+      vr = dot_product(solr(2:4), mesh%sub_face(id_sub_face)%norm)
       ! ordre 2 : meme extrapolation GRP que dans la passe de vitesse. Seuls p et
       ! v.n sont reconstruits (ce sont les seuls gradients disponibles) ; e_l et
       ! e_r restent les moyennes de maille, comme dans 'classic' dont la
       ! fermeture ne fait jamais intervenir l'energie de maille.
       if (second_order) then
-        call grp_half_step(mesh, idl, i_vert, mesh%face(id_face)%norm, &
+        call grp_half_step(mesh, idl, i_vert, mesh%sub_face(id_sub_face)%norm, &
           dt, taul, gl, grad_v, grad_p, div_v, pl, vl)
-        if (idr > 0) call grp_half_step(mesh, idr, i_vert, mesh%face(id_face)%norm, &
+        if (idr > 0) call grp_half_step(mesh, idr, i_vert, mesh%sub_face(id_sub_face)%norm, &
           dt, taur, gr, grad_v, grad_p, div_v, pr, vr)
       end if
 
@@ -7649,8 +7649,8 @@ contains
       ! l'etre e_bar (parite).
       ! mu = lam * phi (phi = 1 hors mode wip). La MEME substitution est faite
       ! dans rs_vp_ep, ce qui preserve la telescopie donc la conservation exacte.
-      mu_l = lam_l*wip_phi(dot_product(u_p, mesh%face(id_face)%norm), vl, taul, pl, gl, pr - pl)
-      mu_r = lam_r*wip_phi(dot_product(u_p, mesh%face(id_face)%norm), vr, taur, pr, gr, pr - pl)
+      mu_l = lam_l*wip_phi(dot_product(u_p, mesh%sub_face(id_sub_face)%norm), vl, taul, pl, gl, pr - pl)
+      mu_r = lam_r*wip_phi(dot_product(u_p, mesh%sub_face(id_sub_face)%norm), vr, taur, pr, gr, pr - pl)
       if (mu_l + mu_r <= 0.0_DOUBLE) cycle
       if ((pi_pp_eps2 .or. pi_pp_eps2m) .and. present(pp_in)) then
         ! ep_node porte kappa : num accumule -N, den la ponderation choisie.
@@ -8114,10 +8114,10 @@ contains
           id_face = mesh%sub_face(id_sub_face)%mesh_face
           id_vert = mesh%sub_face(id_sub_face)%mesh_vert
           if( mesh%face(id_face)%left_neigh == i ) then
-            norm = mesh%face(id_face)%norm
+            norm = mesh%sub_face(id_sub_face)%norm
             id_nb = mesh%face(id_face)%right_neigh
           else
-            norm = -mesh%face(id_face)%norm
+            norm = -mesh%sub_face(id_sub_face)%norm
             id_nb = mesh%face(id_face)%left_neigh
           end if
           ! Au BORD on garde rho*a seul, comme la branche de bord du flux.
@@ -8947,14 +8947,14 @@ contains
           end if
         end if
         sol_r = sol(:, le)
-        sol_r(2:4) = sol_l(2:4) + 2.0_DOUBLE*(dot_product(v_target, mesh%face(id_face)%norm) &
-          - dot_product(sol_l(2:4), mesh%face(id_face)%norm))*mesh%face(id_face)%norm
+        sol_r(2:4) = sol_l(2:4) + 2.0_DOUBLE*(dot_product(v_target, mesh%sub_face(id_sub_face)%norm) &
+          - dot_product(sol_l(2:4), mesh%sub_face(id_sub_face)%norm))*mesh%sub_face(id_sub_face)%norm
       end if
       sol_w_l = lag_to_primit(sol_l, gamma_arr(le))
       sol_w_r = lag_to_primit(sol_r, gamma_arr(le))
       grad_p = grad_p + (sol_w_r(5) - sol_w_l(5)) &
         * mesh%sub_face(id_sub_face)%area&
-        * mesh%face(id_face)%norm
+        * mesh%sub_face(id_sub_face)%norm
     end do
     grad_p = grad_p / mesh%vert(id_vert)%volume
 
@@ -9040,15 +9040,15 @@ contains
           end if
         end if
         sol_r = sol(:, le)
-        sol_r(2:4) = sol_l(2:4) + 2.0_DOUBLE*(dot_product(v_target, mesh%face(id_face)%norm) &
-          - dot_product(sol_l(2:4), mesh%face(id_face)%norm))*mesh%face(id_face)%norm
+        sol_r(2:4) = sol_l(2:4) + 2.0_DOUBLE*(dot_product(v_target, mesh%sub_face(id_sub_face)%norm) &
+          - dot_product(sol_l(2:4), mesh%sub_face(id_sub_face)%norm))*mesh%sub_face(id_sub_face)%norm
       end if
       sol_w_l = lag_to_primit(sol_l, gamma_arr(le))
       sol_w_r = lag_to_primit(sol_r, gamma_arr(le))
       div_v = div_v &
         + dot_product(sol_w_r(2:4) - sol_w_l(2:4), &
         mesh%sub_face(id_sub_face)%area&
-        * mesh%face(id_face)%norm)
+        * mesh%sub_face(id_sub_face)%norm)
     end do
     div_v = div_v / mesh%vert(id_vert)%volume
     h_p = compute_length(mesh, id_vert, method, b2d, b2d_h)
@@ -9159,7 +9159,7 @@ contains
         ! wall-tangential projection for every genuinely 2D lateral wall.
         if (.not. (boundary_2d .and. abs(mesh%face(id_face)%norm(3)) > 1.0_DOUBLE - 1e-8_DOUBLE)) then
           Bp = Bp &
-            + mesh%sub_face(id_sub_face)%area*mesh%face(id_face)%norm
+            + mesh%sub_face(id_sub_face)%area*mesh%sub_face(id_sub_face)%norm
         end if
       end if
     end do
@@ -9195,9 +9195,9 @@ contains
         ( boundary_2d .and. abs(mesh%face(id_face)%norm(3)) < 1e-12_DOUBLE) ) then
         if( mesh%face(id_face)%left_neigh  &
           == mesh%sub_elem(id_sub_elem)%mesh_elem ) then
-          norm = norm + mesh%sub_face(id_sub_face)%area*mesh%face(id_face)%norm
+          norm = norm + mesh%sub_face(id_sub_face)%area*mesh%sub_face(id_sub_face)%norm
         else
-          norm = norm - mesh%sub_face(id_sub_face)%area*mesh%face(id_face)%norm
+          norm = norm - mesh%sub_face(id_sub_face)%area*mesh%sub_face(id_sub_face)%norm
         end if
       end if
     end do
@@ -9754,7 +9754,7 @@ contains
       do j = 1, mesh%vert(i)%n_sub_faces_neigh
         id_sub_face = mesh%vert(i)%sub_face_neigh(j)
         id_face = mesh%sub_face(id_sub_face)%mesh_face
-        nrm = mesh%face(id_face)%norm
+        nrm = mesh%sub_face(id_sub_face)%norm
         if (b2d .and. abs(nrm(3)) > 1.0_DOUBLE - 1e-8_DOUBLE) cycle
         idl = mesh%face(id_face)%left_neigh
         idr = mesh%face(id_face)%right_neigh
@@ -9858,7 +9858,7 @@ contains
         idl = mesh%face(id_face)%left_neigh
         idr = mesh%face(id_face)%right_neigh
         k = k + 1
-        norms(:, k) = mesh%face(id_face)%norm
+        norms(:, k) = mesh%sub_face(id_sub_face)%norm
         areas(k) = mesh%sub_face(id_sub_face)%area
         sol_lr(:, 1, k) = sol(:, idl)
         gammas(1, k) = gamma_arr(idl)
@@ -9870,10 +9870,10 @@ contains
           if (idr < 0) then
             if (-idr <= n_bc) then
               if (trim(bc_type(-idr)) == 'piston') &
-                v_target = dot_product(bc_val(2:4, -idr), mesh%face(id_face)%norm)
+                v_target = dot_product(bc_val(2:4, -idr), mesh%sub_face(id_sub_face)%norm)
             end if
           end if
-          sol_lr(:, 2, k) = mirror_state(sol(:, idl), mesh%face(id_face)%norm, v_target)
+          sol_lr(:, 2, k) = mirror_state(sol(:, idl), mesh%sub_face(id_sub_face)%norm, v_target)
           gammas(2, k) = gamma_arr(idl)
         end if
       end do
