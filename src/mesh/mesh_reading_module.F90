@@ -176,7 +176,7 @@ contains
       if (trim(meshfile(ppos:)) == ".cgns") then
 #ifdef SUBFV_HAVE_CGNS
         call read_mesh_cgns_dist(mesh, meshfile_path, meshfile, n_bc, bc_name, me, &
-          num_procs, mpi_send_recv)
+          num_procs, mpi_send_recv, part_ghost_layers)
         return
 #else
         print *, achar(27)//"[31m[-] .cgns mesh given but subfv was built without "// &

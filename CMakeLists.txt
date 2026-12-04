@@ -29,8 +29,7 @@ target_include_directories(core PUBLIC ${CMAKE_BINARY_DIR}/mod/core)
 # ── Parallel CGNS reading + in-code partitioning (src/partition/) ─────────────
 # A .cgns meshfile is then read block-wise by every rank, partitioned
 # (ParMETIS) and given its node-based ghost layer in the code itself, with
-# no subfv-gmsh pre-partitioning. Needs CGNS built on parallel HDF5 and,
-# optionally, ParMETIS (otherwise only SUBFV_PARTITIONER=block is available).
+# no subfv-gmsh pre-partitioning. Needs CGNS built on parallel HDF5 and ParMETIS.
 option(SUBFV_ENABLE_CGNS "Read .cgns meshes in parallel with in-code partitioning" ON)
 if(SUBFV_ENABLE_CGNS)
   # Prefixes pris dans l ENVIRONNEMENT quand il les fournit (module de cluster,
@@ -74,8 +73,26 @@ if(SUBFV_ENABLE_CGNS)
       endif()
     endforeach()
   endif()
-  if(NOT CGNS_LIBRARY OR NOT CGNS_MOD_DIR OR NOT HDF5_C_LIBRARY OR NOT HDF5_IS_PARALLEL)
-    if(HDF5_C_LIBRARY AND NOT HDF5_IS_PARALLEL)
+  find_library(PARMETIS_LIBRARY parmetis HINTS ${PARMETIS_ROOT}/lib NO_DEFAULT_PATH)
+  find_library(METIS_LIBRARY metis HINTS ${PARMETIS_ROOT}/lib NO_DEFAULT_PATH)
+  find_library(GKLIB_LIBRARY GKlib HINTS ${PARMETIS_ROOT}/lib NO_DEFAULT_PATH)
+  # ParMETIS is called directly from Fortran (its own Fortran entry points), which
+  # requires 32-bit idx_t/real_t to match integer(c_int)/real(c_float).
+  find_file(METIS_HEADER metis.h HINTS ${PARMETIS_ROOT}/include NO_DEFAULT_PATH)
+  if(METIS_HEADER)
+    file(STRINGS ${METIS_HEADER} METIS_IDXW REGEX "^#define IDXTYPEWIDTH")
+    file(STRINGS ${METIS_HEADER} METIS_REALW REGEX "^#define REALTYPEWIDTH")
+    if(NOT METIS_IDXW MATCHES "32" OR NOT METIS_REALW MATCHES "32")
+      message(WARNING "subfv: ParMETIS not built with 32-bit idx_t/real_t, ignoring it")
+      set(PARMETIS_LIBRARY PARMETIS_LIBRARY-NOTFOUND)
+    endif()
+  endif()
+  if(NOT CGNS_LIBRARY OR NOT CGNS_MOD_DIR OR NOT HDF5_C_LIBRARY OR NOT HDF5_IS_PARALLEL
+     OR NOT PARMETIS_LIBRARY OR NOT METIS_LIBRARY)
+    if(NOT PARMETIS_LIBRARY OR NOT METIS_LIBRARY)
+      message(WARNING "subfv: ParMETIS not found (PARMETIS_ROOT=${PARMETIS_ROOT}): "
+        "building WITHOUT the parallel .cgns reader (.msh + subfv-gmsh only)")
+    elseif(HDF5_C_LIBRARY AND NOT HDF5_IS_PARALLEL)
       message(WARNING "subfv: HDF5 found (${HDF5_C_LIBRARY}) but NOT parallel: "
         "building WITHOUT the parallel .cgns reader. Load a parallel HDF5 module "
         "(it exports HDF5_ROOT_DIR) or pass -DHDF5_ROOT=<prefix>.")
@@ -96,32 +113,13 @@ if(SUBFV_ENABLE_CGNS)
   target_compile_definitions(core PRIVATE SUBFV_HAVE_CGNS)
   target_link_libraries(core PUBLIC ${CGNS_LIBRARY} ${HDF5_C_LIBRARY})
 
-  find_library(PARMETIS_LIBRARY parmetis HINTS ${PARMETIS_ROOT}/lib NO_DEFAULT_PATH)
-  find_library(METIS_LIBRARY metis HINTS ${PARMETIS_ROOT}/lib NO_DEFAULT_PATH)
-  find_library(GKLIB_LIBRARY GKlib HINTS ${PARMETIS_ROOT}/lib NO_DEFAULT_PATH)
-  # ParMETIS is called directly from Fortran (its own Fortran entry points), which
-  # requires 32-bit idx_t/real_t to match integer(c_int)/real(c_float).
-  find_file(METIS_HEADER metis.h HINTS ${PARMETIS_ROOT}/include NO_DEFAULT_PATH)
-  if(METIS_HEADER)
-    file(STRINGS ${METIS_HEADER} METIS_IDXW REGEX "^#define IDXTYPEWIDTH")
-    file(STRINGS ${METIS_HEADER} METIS_REALW REGEX "^#define REALTYPEWIDTH")
-    if(NOT METIS_IDXW MATCHES "32" OR NOT METIS_REALW MATCHES "32")
-      message(WARNING "subfv: ParMETIS not built with 32-bit idx_t/real_t, ignoring it")
-      set(PARMETIS_LIBRARY PARMETIS_LIBRARY-NOTFOUND)
-    endif()
+  target_link_libraries(core PUBLIC ${PARMETIS_LIBRARY} ${METIS_LIBRARY})
+  if(GKLIB_LIBRARY)
+    target_link_libraries(core PUBLIC ${GKLIB_LIBRARY})
   endif()
-  if(PARMETIS_LIBRARY AND METIS_LIBRARY)
-    target_compile_definitions(core PRIVATE SUBFV_HAVE_PARMETIS)
-    target_link_libraries(core PUBLIC ${PARMETIS_LIBRARY} ${METIS_LIBRARY})
-    if(GKLIB_LIBRARY)
-      target_link_libraries(core PUBLIC ${GKLIB_LIBRARY})
-    endif()
-    # the static ParMETIS archive needs the C MPI library, placed after it (--as-needed)
-    target_link_libraries(core PUBLIC ${MPI_mpi_LIBRARY})
-    message(STATUS "subfv: CGNS reader with ParMETIS partitioning")
-  else()
-    message(STATUS "subfv: CGNS reader without ParMETIS (block partition only)")
-  endif()
+  # the static ParMETIS archive needs the C MPI library, placed after it (--as-needed)
+  target_link_libraries(core PUBLIC ${MPI_mpi_LIBRARY})
+  message(STATUS "subfv: CGNS reader with ParMETIS partitioning")
 endif()
 
 # ── NS library (partagée par subfvns et subfvshear) ───────────────────────────

@@ -38,6 +38,7 @@ program main
 
   call read_input_parameters("input_data.f")
   call init_flags()
+  part_weight_nodal = activate_diffusion
 
   call read_mesh_msh(mesh, meshfile_path, meshfile, &
     n_bc, bc_name, me, num_procs, mpi_send_recv)

@@ -356,6 +356,7 @@ module ns_global_data_module
 
 contains
   subroutine read_input_parameters(filename)
+    use mesh_module, only: part_ghost_layers
     implicit none
 
     character(len=*), intent(in) :: filename
@@ -363,7 +364,7 @@ contains
     integer(kind=ENTIER) :: funit
 
     namelist /INPUT_PARAM/ &
-      meshfile_path, meshfile, &
+      meshfile_path, meshfile, part_ghost_layers, &
       rescale, rescale_factor, &
       periodic_mesh, &
       use_cylinder_map, dim_cylinder_map, &

@@ -4,6 +4,11 @@ module mesh_module
 
   private
 
+  ! partition ParMETIS (.cgns) ponderee par le cout des systemes nodaux de diffusion
+  logical, public :: part_weight_nodal = .false.
+  ! nombre de couches de mailles fantomes du decoupage ParMETIS (.cgns)
+  integer(kind=ENTIER), public :: part_ghost_layers = 1
+
   public :: mesh_type
 
   public :: vert_type
