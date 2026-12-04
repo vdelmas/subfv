@@ -640,6 +640,26 @@ contains
     call dgetri(n, A, n, ipiv, work, n, info)
   end subroutine inv_lapack
 
+  ! C = At A^-1 Bm et cv = At A^-1 bv par LU (sans inverse) ; sortie : Bm <- A^-1 Bm, bv <- A^-1 bv
+  subroutine schur_lu_blas(At, A, Bm, bv, C, cv, m, n, k)
+    implicit none
+    integer(kind=ENTIER), intent(in) :: m, n, k
+    real(kind=DOUBLE), dimension(m, n), intent(in) :: At
+    real(kind=DOUBLE), dimension(n, n), intent(inout) :: A
+    real(kind=DOUBLE), dimension(n, k), intent(inout) :: Bm
+    real(kind=DOUBLE), dimension(n), intent(inout) :: bv
+    real(kind=DOUBLE), dimension(m, k), intent(out) :: C
+    real(kind=DOUBLE), dimension(m), intent(out) :: cv
+    integer(kind=ENTIER) :: info
+    integer(kind=ENTIER), dimension(n) :: ipiv
+
+    call dgetrf(n, n, A, n, ipiv, info)
+    call dgetrs('N', n, k, A, n, ipiv, Bm, n, info)
+    call dgetrs('N', n, 1, A, n, ipiv, bv, n, info)
+    call dgemm('N', 'N', m, k, n, 1.0_DOUBLE, At, m, Bm, n, 0.0_DOUBLE, C, m)
+    call dgemv('N', m, n, 1.0_DOUBLE, At, m, bv, 1, 0.0_DOUBLE, cv, 1)
+  end subroutine schur_lu_blas
+
   subroutine lu_solve_inplace_lapack(n, A, x, b)
     implicit none
     integer(kind=ENTIER), intent(in) :: n

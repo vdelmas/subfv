@@ -200,8 +200,7 @@ contains
   subroutine build_momentum_diff_mat_into_global_mat_diag(mesh, diag, rhs, sol, mu_arr, mu0corr)
     use ns_global_data_module, only: diff_dom_mom
     use linear_solver_module, &
-      only: eye3, tensor_product_3, inv_lapack, matmul3_blas, &
-      matmul2_blas, matvec2_blas, matvec_blas
+      only: eye3, tensor_product_3, schur_lu_blas, matvec_blas
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -261,16 +260,10 @@ contains
           blc_3(:, :, p) = transpose(Spc) / sol(1, iep)
         end do
 
-        ! Compute Vf = S*Ve + B, then invert N in-place, compute all products with dgemm
+        ! LU de N : S <- N^{-1} S, B <- N^{-1} B, puis Vf = N^{-1}*(S*Ve+B)
+        call schur_lu_blas(S_tilde_T, N, S, B, SNS, SB, 3*nsen, 3*nsfn, 3*nsen)
         call matvec_blas(S, Ve, Vf, 3*nsfn, 3*nsen)
         Vf = Vf + B
-
-        call inv_lapack(3*nsfn, N)
-        call matmul3_blas(S_tilde_T, N, S, SNS, 3*nsen, 3*nsfn, 3*nsfn, 3*nsen)
-        call matvec2_blas(S_tilde_T, N, B, SB, 3*nsen, 3*nsfn, 3*nsfn)
-        ! B is no longer needed; reuse as temp for N^{-1}*(S*Ve+B)
-        call matvec_blas(N, Vf, B, 3*nsfn, 3*nsfn)
-        Vf = B
         call matvec_blas(SNS, Ve, SNS_Ve, 3*nsen, 3*nsen)
 
         do l = 1, nsen
