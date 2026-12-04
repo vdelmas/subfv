@@ -200,7 +200,7 @@ contains
   subroutine build_momentum_diff_mat_into_global_mat_diag(mesh, diag, rhs, sol, mu_arr, mu0corr)
     use ns_global_data_module, only: diff_dom_mom
     use linear_solver_module, &
-      only: eye3, tensor_product_3, schur_lu_blas, schur_chol_blas, matvec_blas
+      only: eye3, tensor_product_3, schur_lu_blas, schur_sym_blas, chol_lt_solve_blas, matvec_blas
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -221,6 +221,7 @@ contains
     real(kind=DOUBLE), dimension(:, :, :), allocatable :: mself
     real(kind=DOUBLE), dimension(:, :), allocatable :: moff
     integer(kind=ENTIER) :: r, ii
+    logical :: bnd
 
     allocate(mself(3, 3, mesh%n_elems), moff(3, mesh%n_elems)); mself = 0.0_DOUBLE; moff = 0.0_DOUBLE
     do id_vert = 1, mesh%n_vert
@@ -262,13 +263,15 @@ contains
 
         ! LU de N : S <- N^{-1} S, B <- N^{-1} B, puis Vf = N^{-1}*(S*Ve+B)
         ! N symetrique definie positive sauf aux noeuds de bord (lignes de CL)
-        if (any(mesh%sub_face(mesh%vert(id_vert)%sub_face_neigh(1:nsfn))%right_sub_elem_neigh <= 0)) then
+        bnd = any(mesh%sub_face(mesh%vert(id_vert)%sub_face_neigh(1:nsfn))%right_sub_elem_neigh <= 0)
+        if (bnd) then
           call schur_lu_blas(S_tilde_T, N, S, B, SNS, SB, 3*nsen, 3*nsfn, 3*nsen)
         else
-          call schur_chol_blas(S_tilde_T, N, S, B, SNS, SB, 3*nsen, 3*nsfn, 3*nsen)
+          call schur_sym_blas(N, S, B, SNS, SB, 3*nsfn, 3*nsen)
         end if
         call matvec_blas(S, Ve, Vf, 3*nsfn, 3*nsen)
         Vf = Vf + B
+        if (.not. bnd) call chol_lt_solve_blas(3*nsfn, N, Vf)
         call matvec_blas(SNS, Ve, SNS_Ve, 3*nsen, 3*nsen)
 
         do l = 1, nsen
