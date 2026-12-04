@@ -77,6 +77,10 @@ module ns_global_data_module
   integer, parameter :: SCHEME_MODIFIED_THREE_WAVE  = 5  ! "modified_three_wave"
   integer, parameter :: SCHEME_MULTI_POINT_PRESSURE    = 6  ! "multi_point_pressure"
   integer, parameter :: SCHEME_MULTI_POINT_PRESSURE_PH = 8  ! "multi_point_pressure_ph"
+  ! nodal pressure for the acoustic part, face pressure for the compressive part (lam = rho a + rho Gamma Delta)
+  integer, parameter :: SCHEME_MULTI_POINT_PRESSURE_SH = 75 ! "multi_point_pressure_sh"
+  ! face pressure pbar_f(lac) + delta_f + delta_p, delta_p the div v part of p_p (riemann_devel v7)
+  integer, parameter :: SCHEME_MULTI_POINT_PRESSURE_PF = 76 ! "multi_point_pressure_pf"
   integer, parameter :: SCHEME_WIP                     = 7  ! "WIP"
   integer, parameter :: SCHEME_USI3D                   = 9  ! "USI3D"
   integer, parameter :: SCHEME_MULTI_POINT_VILAR       = 10 ! "multi_point_vilar"
@@ -540,6 +544,10 @@ contains
       scheme_id = SCHEME_MULTI_POINT_PRESSURE
     else if (t == "multi_point_pressure_ph") then
       scheme_id = SCHEME_MULTI_POINT_PRESSURE_PH
+    else if (t == "multi_point_pressure_sh") then
+      scheme_id = SCHEME_MULTI_POINT_PRESSURE_SH
+    else if (t == "multi_point_pressure_pf") then
+      scheme_id = SCHEME_MULTI_POINT_PRESSURE_PF
     else if (t == "multi_point_vilar") then
       scheme_id = SCHEME_MULTI_POINT_VILAR
     else if (t == "WIP") then

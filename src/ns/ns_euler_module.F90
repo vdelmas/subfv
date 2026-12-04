@@ -571,7 +571,7 @@ contains
     use ns_global_data_module, only: bc_style, scheme, exclude_bound_vert, &
       scheme_id, ener_lambda_pos, ener_internal, ener_pstar, mpp_eps_diag, &
       SCHEME_MULTI_POINT, SCHEME_MULTI_POINT_ISO, SCHEME_MULTI_POINT_PRESSURE, &
-      SCHEME_MULTI_POINT_PRESSURE_PH, &
+      SCHEME_MULTI_POINT_PRESSURE_PH, SCHEME_MULTI_POINT_PRESSURE_SH, SCHEME_MULTI_POINT_PRESSURE_PF, &
       SCHEME_THREE_WAVE, SCHEME_TWO_WAVE, SCHEME_MODIFIED_THREE_WAVE, &
       SCHEME_THREE_WAVE_ENTHALPY, SCHEME_MULTI_POINT_ENTHALPY, SCHEME_THREE_WAVE_ENTHALPY2, &
       SCHEME_MULTI_POINT_VILAR, &
@@ -696,6 +696,12 @@ contains
       p_nodal = 0.0_DOUBLE
       call compute_lambdas_and_solve_nodal_pressure(mesh, id_vert, &
         sol_w_lr, lambda, p_bars, p_nodal)
+    case (SCHEME_MULTI_POINT_PRESSURE_SH)
+      ! p_bars holds delta_f, the compressive face correction
+      call nodal_pressure_split_lambda(mesh, id_vert, sol_w_lr, lambda, p_bars, p_nodal)
+    case (SCHEME_MULTI_POINT_PRESSURE_PF)
+      ! p_nodal holds delta_p, p_bars holds q_f = pbar_f(lac) + delta_f
+      call nodal_pressure_face_split(mesh, id_vert, sol_w_lr, lambda, p_bars, p_nodal)
     end select
 
     ! --- multi_point_ener*: nodal pressure p_p and nodal energy e_p ---
@@ -1527,6 +1533,11 @@ contains
       case (SCHEME_MULTI_POINT_PRESSURE_PH)
         call multi_point_pressure_ph(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
           mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), p_nodal, &
+          lambda(1, j), lambda(2, j), sl, sr)
+      case (SCHEME_MULTI_POINT_PRESSURE_SH, SCHEME_MULTI_POINT_PRESSURE_PF)
+        ! same star state: (p_p, delta_f) for _sh, (delta_p, q_f) for _pf
+        call multi_point_pressure_sh(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
+          mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), p_nodal, p_bars(j), &
           lambda(1, j), lambda(2, j), sl, sr)
       case default
         print*,"Unknown scheme"

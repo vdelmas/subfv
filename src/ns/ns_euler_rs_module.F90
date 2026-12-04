@@ -1346,6 +1346,179 @@ contains
     end do
   end subroutine compute_lambdas_and_solve_nodal_pressure
 
+  ! Split Lagrangian wave speed lam = rho a + rho Gamma Delta_f, Delta_f = max(0, u_l - u_r):
+  ! p_p = sum A c_f pt_f(lam_ac) / sum A c_f, c_f = 1/lam_l + 1/lam_r, delta_f = pt_f(lam) - pt_f(lam_ac).
+  subroutine nodal_pressure_split_lambda(mesh, id_vert, sol_w_lr, lambda, delta, p_node)
+    use ns_global_data_module, only: gamma
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: id_vert
+    real(kind=DOUBLE), dimension(5, 2, mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(in) :: sol_w_lr
+    real(kind=DOUBLE), dimension(2, mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(inout) :: lambda
+    real(kind=DOUBLE), dimension(mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(inout) :: delta
+    real(kind=DOUBLE), intent(inout) :: p_node
+
+    integer(kind=ENTIER) :: j, id_sub_face
+    real(kind=DOUBLE) :: rhol, vn_l, pl, rhor, vn_r, pr, lac_l, lac_r, lam_l, lam_r
+    real(kind=DOUBLE) :: dlt, pt_ac, pt_full, c_f, s1, s2, gam_sh
+
+    gam_sh = 0.5_DOUBLE*(gamma + 1.0_DOUBLE)
+    s1 = 0.0_DOUBLE
+    s2 = 0.0_DOUBLE
+    do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      rhol = sol_w_lr(1, 1, j)
+      vn_l = dot_product(sol_w_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm)
+      pl   = sol_w_lr(5, 1, j)
+      rhor = sol_w_lr(1, 2, j)
+      vn_r = dot_product(sol_w_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
+      pr   = sol_w_lr(5, 2, j)
+
+      dlt   = max(0.0_DOUBLE, vn_l - vn_r)
+      lac_l = rhol*sound_speed_w(sol_w_lr(:, 1, j))
+      lac_r = rhor*sound_speed_w(sol_w_lr(:, 2, j))
+      lam_l = lac_l + rhol*gam_sh*dlt
+      lam_r = lac_r + rhor*gam_sh*dlt
+
+      pt_ac   = (lac_r*pl + lac_l*pr - lac_l*lac_r*(vn_r - vn_l))/(lac_l + lac_r)
+      pt_full = (lam_r*pl + lam_l*pr - lam_l*lam_r*(vn_r - vn_l))/(lam_l + lam_r)
+      c_f     = 1.0_DOUBLE/lam_l + 1.0_DOUBLE/lam_r
+
+      delta(j) = pt_full - pt_ac
+      lambda(1, j) = lam_l
+      lambda(2, j) = lam_r
+      s1 = s1 + mesh%sub_face(id_sub_face)%area*c_f*pt_ac
+      s2 = s2 + mesh%sub_face(id_sub_face)%area*c_f
+    end do
+    p_node = s1/s2
+  end subroutine nodal_pressure_split_lambda
+
+  ! Face closure p*_f = pbar_f(lac) + delta_f + delta_p: q_f = pbar_f(lac) + delta_f per sub-face,
+  ! delta_p = -sum_f W_f Z_f(lac) [u]_f = p_p - <p>_p, W_f = A_f c_f / sum A c (full lam).
+  subroutine nodal_pressure_face_split(mesh, id_vert, sol_w_lr, lambda, q_f, delta_p)
+    use ns_global_data_module, only: gamma
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: id_vert
+    real(kind=DOUBLE), dimension(5, 2, mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(in) :: sol_w_lr
+    real(kind=DOUBLE), dimension(2, mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(inout) :: lambda
+    real(kind=DOUBLE), dimension(mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(inout) :: q_f
+    real(kind=DOUBLE), intent(inout) :: delta_p
+
+    integer(kind=ENTIER) :: j, id_sub_face
+    real(kind=DOUBLE) :: rhol, vn_l, pl, rhor, vn_r, pr, lac_l, lac_r, lam_l, lam_r
+    real(kind=DOUBLE) :: dlt, pbar_ac, z_ac, pt_full, c_f, s1, s2, gam_sh
+
+    gam_sh = 0.5_DOUBLE*(gamma + 1.0_DOUBLE)
+    s1 = 0.0_DOUBLE
+    s2 = 0.0_DOUBLE
+    do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      rhol = sol_w_lr(1, 1, j)
+      vn_l = dot_product(sol_w_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm)
+      pl   = sol_w_lr(5, 1, j)
+      rhor = sol_w_lr(1, 2, j)
+      vn_r = dot_product(sol_w_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
+      pr   = sol_w_lr(5, 2, j)
+
+      dlt   = max(0.0_DOUBLE, vn_l - vn_r)
+      lac_l = rhol*sound_speed_w(sol_w_lr(:, 1, j))
+      lac_r = rhor*sound_speed_w(sol_w_lr(:, 2, j))
+      lam_l = lac_l + rhol*gam_sh*dlt
+      lam_r = lac_r + rhor*gam_sh*dlt
+
+      pbar_ac = (lac_r*pl + lac_l*pr)/(lac_l + lac_r)
+      z_ac    = lac_l*lac_r/(lac_l + lac_r)
+      pt_full = (lam_r*pl + lam_l*pr - lam_l*lam_r*(vn_r - vn_l))/(lam_l + lam_r)
+      c_f     = 1.0_DOUBLE/lam_l + 1.0_DOUBLE/lam_r
+
+      ! q_f = pbar_f(lac) + delta_f, delta_f = pt(lam) - pt(lac)
+      q_f(j) = pt_full + z_ac*(vn_r - vn_l)
+      lambda(1, j) = lam_l
+      lambda(2, j) = lam_r
+      s1 = s1 - mesh%sub_face(id_sub_face)%area*c_f*z_ac*(vn_r - vn_l)
+      s2 = s2 + mesh%sub_face(id_sub_face)%area*c_f
+    end do
+    delta_p = s1/s2
+  end subroutine nodal_pressure_face_split
+
+  ! Star states of multi_point_pressure_ph with p*_f = p_p + delta_f; energy flux
+  ! F_s = p_p u*_s + delta_f u^c, u^c = (lam_l u*_l + lam_r u*_r)/(lam_l + lam_r) = vn_bar.
+  subroutine multi_point_pressure_sh(sol_w_l, sol_w_r, n, lr_flux, p_nodal, delta, &
+      lambda_l, lambda_r, sl, sr)
+    implicit none
+
+    real(kind=DOUBLE), intent(in) :: p_nodal, delta
+    real(kind=DOUBLE), dimension(5), intent(in) :: sol_w_l, sol_w_r
+    real(kind=DOUBLE), dimension(3), intent(in) :: n
+    real(kind=DOUBLE), dimension(5) :: sol_l, sol_r
+    real(kind=DOUBLE), intent(inout) :: lambda_l, lambda_r
+    real(kind=DOUBLE), dimension(5, 2), intent(inout) :: lr_flux
+    real(kind=DOUBLE), intent(inout) :: sl, sr
+
+    real(kind=DOUBLE) :: rhol, rhor, vn_l, vn_r, pl, pr, el, er, pst, fe_l, fe_r
+    real(kind=DOUBLE) :: vn_bar, vn_l_et, vn_r_et, rhol_et, rhor_et
+    real(kind=DOUBLE), dimension(3) :: vt_l, vt_r
+    real(kind=DOUBLE), dimension(5) :: fl, fr, sol_l_et, sol_r_et
+
+    rhol  = sol_w_l(1)
+    vn_l  = dot_product(sol_w_l(2:4), n)
+    pl    = sol_w_l(5)
+    vt_l  = sol_w_l(2:4) - vn_l*n
+    sol_l = primit_to_conserv(sol_w_l)
+    el    = sol_l(5)/rhol
+
+    rhor  = sol_w_r(1)
+    vn_r  = dot_product(sol_w_r(2:4), n)
+    pr    = sol_w_r(5)
+    vt_r  = sol_w_r(2:4) - vn_r*n
+    sol_r = primit_to_conserv(sol_w_r)
+    er    = sol_r(5)/rhor
+
+    fl(1)   = vn_l*sol_l(1)
+    fl(2:4) = vn_l*sol_l(2:4) + pl*n
+    fl(5)   = (sol_l(5) + pl)*vn_l
+
+    fr(1)   = vn_r*sol_r(1)
+    fr(2:4) = vn_r*sol_r(2:4) + pr*n
+    fr(5)   = (sol_r(5) + pr)*vn_r
+
+    pst    = p_nodal + delta
+    vn_bar = (lambda_l*vn_l + lambda_r*vn_r - (pr - pl))/(lambda_r + lambda_l)
+
+    vn_l_et = vn_l - (pst - pl)/lambda_l
+    vn_r_et = vn_r + (pst - pr)/lambda_r
+    fe_l = p_nodal*vn_l_et + delta*vn_bar
+    fe_r = p_nodal*vn_r_et + delta*vn_bar
+
+    rhol_et  = 1.0_DOUBLE/(1.0_DOUBLE/rhol + (vn_bar - vn_l)/lambda_l)
+    sol_l_et(1)   = rhol_et
+    sol_l_et(2:4) = rhol_et*(vt_l + vn_l_et*n)
+    sol_l_et(5)   = rhol_et*(el + (pl*vn_l - fe_l)/lambda_l)
+
+    rhor_et  = 1.0_DOUBLE/(1.0_DOUBLE/rhor + (vn_r - vn_bar)/lambda_r)
+    sol_r_et(1)   = rhor_et
+    sol_r_et(2:4) = rhor_et*(vt_r + vn_r_et*n)
+    sol_r_et(5)   = rhor_et*(er + (fe_r - pr*vn_r)/lambda_r)
+
+    sl = vn_l - lambda_l/rhol
+    sr = vn_r + lambda_r/rhor
+
+    lr_flux(:, 1) = 0.5_DOUBLE*(fl + fr) - 0.5_DOUBLE* &
+      (abs(sl)*(sol_l_et - sol_l) + &
+      abs(vn_bar)*(sol_r_et - sol_l_et) + &
+      abs(sr)*(sol_r - sol_r_et))
+    lr_flux(:, 2) = -lr_flux(:, 1)
+  end subroutine multi_point_pressure_sh
+
   subroutine compute_lambdas_and_solve_nodal_velocity_new(ng, weight, norm, &
       lambda_l, lambda_r, sol_w_l, sol_w_r, v_node)
     use ns_global_data_module, only: bc_style, boundary_2d
