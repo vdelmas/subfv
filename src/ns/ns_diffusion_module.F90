@@ -112,7 +112,7 @@ contains
   subroutine build_diff_mat_into_global_mat_diag(mesh, diag, rhs, sol, mu_arr)
     use ns_global_data_module, only: bc_name, bc_type_T, bc_val_T, diff_dom, diff_dom_mom, Cv_p
     use ns_euler_primitives_module, only: temp_u
-    use linear_solver_module, only: schur_lu_blas, matvec_blas
+    use linear_solver_module, only: schur_lu_blas, schur_chol_blas, matvec_blas
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -148,7 +148,12 @@ contains
 
         call build_diff_nodal_system(mesh, id_vert, N, S, S_tilde_T, B, mu_arr)
 
-        call schur_lu_blas(S_tilde_T, N, S, B, SNS, SB, nsen, nsfn, nsen)
+        ! N symetrique definie positive sauf aux noeuds de bord (lignes de CL)
+        if (any(mesh%sub_face(mesh%vert(id_vert)%sub_face_neigh(1:nsfn))%right_sub_elem_neigh <= 0)) then
+          call schur_lu_blas(S_tilde_T, N, S, B, SNS, SB, nsen, nsfn, nsen)
+        else
+          call schur_chol_blas(S_tilde_T, N, S, B, SNS, SB, nsen, nsfn, nsen)
+        end if
 
         !Precompute
         do l = 1, nsen

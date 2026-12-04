@@ -660,6 +660,29 @@ contains
     call dgemv('N', m, n, 1.0_DOUBLE, At, m, bv, 1, 0.0_DOUBLE, cv, 1)
   end subroutine schur_lu_blas
 
+  ! idem schur_lu_blas pour A symetrique definie positive (Cholesky)
+  subroutine schur_chol_blas(At, A, Bm, bv, C, cv, m, n, k)
+    implicit none
+    integer(kind=ENTIER), intent(in) :: m, n, k
+    real(kind=DOUBLE), dimension(m, n), intent(in) :: At
+    real(kind=DOUBLE), dimension(n, n), intent(inout) :: A
+    real(kind=DOUBLE), dimension(n, k), intent(inout) :: Bm
+    real(kind=DOUBLE), dimension(n), intent(inout) :: bv
+    real(kind=DOUBLE), dimension(m, k), intent(out) :: C
+    real(kind=DOUBLE), dimension(m), intent(out) :: cv
+    integer(kind=ENTIER) :: info
+
+    call dpotrf('L', n, A, n, info)
+    if (info /= 0) then
+      print *, "schur_chol_blas: matrice non definie positive, dpotrf info =", info
+      error stop
+    end if
+    call dpotrs('L', n, k, A, n, Bm, n, info)
+    call dpotrs('L', n, 1, A, n, bv, n, info)
+    call dgemm('N', 'N', m, k, n, 1.0_DOUBLE, At, m, Bm, n, 0.0_DOUBLE, C, m)
+    call dgemv('N', m, n, 1.0_DOUBLE, At, m, bv, 1, 0.0_DOUBLE, cv, 1)
+  end subroutine schur_chol_blas
+
   subroutine lu_solve_inplace_lapack(n, A, x, b)
     implicit none
     integer(kind=ENTIER), intent(in) :: n
