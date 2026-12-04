@@ -333,6 +333,9 @@ module ns_global_data_module
   logical :: init_1drp
   real(kind=DOUBLE) :: x1drp
   real(kind=DOUBLE), dimension(5) :: sol_w_1drp_l, sol_w_1drp_r
+  ! cylindrical Riemann problem: sol_w_1drp_l where r < rd (1 + a cos(k theta)), sol_w_1drp_r outside
+  logical :: init_sod_cyl = .false.
+  real(kind=DOUBLE) :: sod_cyl_rd = 0.4_DOUBLE, sod_cyl_a = 0.0_DOUBLE, sod_cyl_k = 0.0_DOUBLE
 
   !Restart
   logical :: init_restart = .FALSE.
@@ -418,6 +421,7 @@ contains
       init_double_mach, &
       init_triple_point, &
       init_1drp, sol_w_1drp_l, sol_w_1drp_r, x1drp, &
+      init_sod_cyl, sod_cyl_rd, sod_cyl_a, sod_cyl_k, &
       error_2d, error_2d_h, &
       init_restart, restart_file, id_vtk_restart, &
       compute_coeffs, pinf, rhoinf, vinf, coeffs_surf, &

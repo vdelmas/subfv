@@ -50,6 +50,15 @@ contains
       do i = 1, mesh%n_elems
         sol(:, i) = primit_to_conserv(sol_uniform)
       end do
+    else if (init_sod_cyl) then
+      do i = 1, mesh%n_elems
+        r_i = sod_cyl_rd*(1.0_DOUBLE + sod_cyl_a*cos(sod_cyl_k*atan2(mesh%elem(i)%coord(2), mesh%elem(i)%coord(1))))
+        if (norm2(mesh%elem(i)%coord(1:2)) < r_i) then
+          sol(:, i) = primit_to_conserv(sol_w_1drp_l)
+        else
+          sol(:, i) = primit_to_conserv(sol_w_1drp_r)
+        end if
+      end do
     else if (init_1drp) then
       do i = 1, mesh%n_elems
         if( mesh%elem(i)%coord(1) < x1drp ) then
