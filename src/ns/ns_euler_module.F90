@@ -228,7 +228,8 @@ contains
       SCHEME_ADV_ARMDMAT, SCHEME_ADV_ARMDUMAT, &
       SCHEME_LAG_LS, SCHEME_LAG_LSU, SCHEME_ADV_ARMDWIP, &
       SCHEME_LAG_LSWIP, SCHEME_LAG_LPP, SCHEME_LAG_LVPPP, SCHEME_LAG_LS1D, SCHEME_LAG_LPF, &
-      SCHEME_LAG_LVPPPEP, SCHEME_LAG_LVPPPESPP, SCHEME_LAG_LVPPPPVP
+      SCHEME_LAG_LVPPPEP, SCHEME_LAG_LVPPPESPP, SCHEME_LAG_LVPPPPVP, &
+      SCHEME_LAG_LVPPPPV, SCHEME_LAG_LVPPPPVI, SCHEME_LAG_LVPPPEPSP, SCHEME_LAG_LVPPPEKP
     use linear_solver_module
     use mpi
     implicit none
@@ -333,13 +334,25 @@ contains
             nsen, flux_sum_vert, id_vert, second_order)
         case (SCHEME_LAG_LVPPPEP)
           call compute_rhs_around_vert_LVPPPEP(mesh, sol, grad, &
-            nsen, flux_sum_vert, id_vert, vp, second_order, .false.)
+            nsen, flux_sum_vert, id_vert, vp, second_order, 0)
         case (SCHEME_LAG_LVPPPESPP)
           call compute_rhs_around_vert_LVPPPEP(mesh, sol, grad, &
-            nsen, flux_sum_vert, id_vert, vp, second_order, .true.)
+            nsen, flux_sum_vert, id_vert, vp, second_order, 1)
+        case (SCHEME_LAG_LVPPPEPSP)
+          call compute_rhs_around_vert_LVPPPEP(mesh, sol, grad, &
+            nsen, flux_sum_vert, id_vert, vp, second_order, 2)
+        case (SCHEME_LAG_LVPPPEKP)
+          call compute_rhs_around_vert_LVPPPEP(mesh, sol, grad, &
+            nsen, flux_sum_vert, id_vert, vp, second_order, 3)
         case (SCHEME_LAG_LVPPPPVP)
           call compute_rhs_around_vert_LVPPPPVP(mesh, sol, grad, &
             nsen, flux_sum_vert, id_vert, vp, second_order)
+        case (SCHEME_LAG_LVPPPPV)
+          call compute_rhs_around_vert_LVPPPPV(mesh, sol, grad, &
+            nsen, flux_sum_vert, id_vert, vp, second_order, .false.)
+        case (SCHEME_LAG_LVPPPPVI)
+          call compute_rhs_around_vert_LVPPPPV(mesh, sol, grad, &
+            nsen, flux_sum_vert, id_vert, vp, second_order, .true.)
         case default
           print*,"Unknown ZB Lagrange"
           error stop
@@ -557,7 +570,7 @@ contains
       SCHEME_MULTI_POINT_ENER_V, SCHEME_MULTI_POINT_ENER_V_ISO, &
       SCHEME_MULTI_POINT_EPS, SCHEME_MULTI_POINT_EPS_ISO, &
       SCHEME_MULTI_POINT_EPS2, SCHEME_MULTI_POINT_EPS2M, SCHEME_MULTI_POINT_PS, SCHEME_MULTI_POINT_PSW, &
-      SCHEME_MULTI_POINT_PV, boundary_2d
+      SCHEME_MULTI_POINT_PV, boundary_2d, SCHEME_MULTI_POINT_SPLIT, SCHEME_MULTI_POINT_SPLIT_ISO
     use linear_solver_module
     use mpi
     implicit none
@@ -626,6 +639,12 @@ contains
     end do
 
     warea = minval(warea)/warea
+
+    if (scheme_id == SCHEME_MULTI_POINT_SPLIT .or. scheme_id == SCHEME_MULTI_POINT_SPLIT_ISO) then
+      call compute_split_around_vert(mesh, sol, grad, id_vert, nsfn, nsen, sol_w_lr, &
+        sum_lambda_vert, flux_sum_vert, vp, second_order, scheme_id == SCHEME_MULTI_POINT_SPLIT_ISO)
+      return
+    end if
 
     select case (scheme_id)
     case (SCHEME_MULTI_POINT, SCHEME_MULTI_POINT_ENTHALPY, &
@@ -1523,6 +1542,238 @@ contains
       end if
     end do
   end subroutine compute_rhs_around_vert
+
+  ! multi_point_split(_iso) : advection AM (iso: AMISO, nodal flux blended with the 1D face flux) + Lagrange LVPPP
+  ! (nodal velocity LVP, nodal pressure LPP), one pass on the stored sub-face states ; eps from the LVP / LPP jumps.
+  subroutine compute_split_around_vert(mesh, sol, grad, id_vert, nsfn, nsen, sol_w_lr, &
+      sum_lambda_vert, flux_sum_vert, vp, second_order, iso)
+    use ns_global_data_module, only: boundary_2d, exclude_bound_vert, split_eps
+    use linear_solver_module, only: tensor_product, inv_lapack
+    implicit none
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
+    real(kind=DOUBLE), dimension(:, :, :), intent(in) :: grad
+    integer(kind=ENTIER), intent(in) :: id_vert, nsfn, nsen
+    real(kind=DOUBLE), dimension(5, 2, nsfn), intent(in) :: sol_w_lr
+    real(kind=DOUBLE), dimension(nsen), intent(inout) :: sum_lambda_vert
+    real(kind=DOUBLE), dimension(5, nsen), intent(inout) :: flux_sum_vert
+    real(kind=DOUBLE), dimension(3, mesh%n_vert), intent(inout) :: vp
+    logical, intent(in) :: second_order, iso
+
+    integer(kind=ENTIER) :: j, id_sub_face, id_sub_elem, id_elem, re, lse, rse, lse_loc, rse_loc
+    real(kind=DOUBLE), dimension(5, 2, nsfn) :: sol_c
+    real(kind=DOUBLE), dimension(2, nsfn) :: vn, aa
+    real(kind=DOUBLE), dimension(3, 3) :: mat, mat0
+    real(kind=DOUBLE), dimension(3) :: norm, rhs_v, rhs_dp, grad_p
+    real(kind=DOUBLE), dimension(5) :: sol_w, sol_p, u_bar, ff, f_l, f_r, flag
+    real(kind=DOUBLE), dimension(5, 2) :: lr_flux
+    real(kind=DOUBLE) :: rhol, rhor, pl, pr, lambda_l, lambda_r, invlamb, vbar, pbar, area, sl, sr
+    real(kind=DOUBLE) :: pp, pp_den, div_v, div_den, a_p, corr, min_apf, lambda, sum_w, wpcf, rhom, am, vm
+    real(kind=DOUBLE), dimension(nsfn) :: cf
+    real(kind=DOUBLE) :: smax, amax, jmax
+
+    rse_loc = 0
+    ! boundary vertex excluded : two_wave on every sub-face, as multi_point
+    if (mesh%vert(id_vert)%is_bound .and. exclude_bound_vert) then
+      vp(:, id_vert) = 0.0_DOUBLE
+      do j = 1, nsfn
+        id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+        lse = mesh%sub_face(id_sub_face)%left_sub_elem_neigh
+        rse = mesh%sub_face(id_sub_face)%right_sub_elem_neigh
+        area = mesh%sub_face(id_sub_face)%area
+        call two_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), mesh%sub_face(id_sub_face)%norm, lr_flux, sl, sr)
+        if (mesh%sub_elem(lse)%mesh_vert /= id_vert) cycle
+        lse_loc = mesh%sub_elem(lse)%id_loc_around_node
+        sum_lambda_vert(lse_loc) = sum_lambda_vert(lse_loc) + area*max(0.0_DOUBLE, -sl)
+        flux_sum_vert(:, lse_loc) = flux_sum_vert(:, lse_loc) + area*lr_flux(:, 1)
+        if (rse <= 0) cycle
+        if (mesh%sub_elem(rse)%mesh_vert /= id_vert) cycle
+        rse_loc = mesh%sub_elem(rse)%id_loc_around_node
+        sum_lambda_vert(rse_loc) = sum_lambda_vert(rse_loc) + area*max(0.0_DOUBLE, sr)
+        flux_sum_vert(:, rse_loc) = flux_sum_vert(:, rse_loc) + area*lr_flux(:, 2)
+      end do
+      return
+    end if
+
+    ! pass 1 : LVP matrix and rhs, LPP pressure, jump parts (eps), min_apf (iso)
+    mat = 0.0_DOUBLE
+    mat0 = 0.0_DOUBLE
+    rhs_v = 0.0_DOUBLE
+    rhs_dp = 0.0_DOUBLE
+    pp = 0.0_DOUBLE
+    pp_den = 0.0_DOUBLE
+    div_v = 0.0_DOUBLE
+    div_den = 0.0_DOUBLE
+    min_apf = huge(1.0_DOUBLE)
+    smax = 0.0_DOUBLE
+    jmax = 0.0_DOUBLE
+    amax = 0.0_DOUBLE
+    do j = 1, nsfn
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      re = mesh%sub_face(id_sub_face)%right_elem_neigh
+      norm = mesh%sub_face(id_sub_face)%norm
+      area = mesh%sub_face(id_sub_face)%area
+      rhol = sol_w_lr(1, 1, j)
+      rhor = sol_w_lr(1, 2, j)
+      pl = sol_w_lr(5, 1, j)
+      pr = sol_w_lr(5, 2, j)
+      vn(1, j) = dot_product(sol_w_lr(2:4, 1, j), norm)
+      vn(2, j) = dot_product(sol_w_lr(2:4, 2, j), norm)
+      aa(1, j) = sound_speed_w(sol_w_lr(:, 1, j))
+      aa(2, j) = sound_speed_w(sol_w_lr(:, 2, j))
+      sol_c(:, 1, j) = primit_to_conserv(sol_w_lr(:, 1, j))
+      sol_c(:, 2, j) = primit_to_conserv(sol_w_lr(:, 2, j))
+      ! split_eps=3 : per-face eps = jump parts of the three_wave speeds lambda/rho, without rho a
+      if (split_eps == 3) cf(j) = max(sqrt(max(0.0_DOUBLE, pr - pl)/rhol), sqrt(max(0.0_DOUBLE, pl - pr)/rhor), &
+        vn(1, j) - vn(2, j), 0.0_DOUBLE)
+
+      lambda_l = max(aa(1, j)*rhol, sqrt(rhol*max(0.0_DOUBLE, pr - pl)), -rhol*(vn(2, j) - vn(1, j)))
+      lambda_r = max(aa(2, j)*rhor, sqrt(rhor*max(0.0_DOUBLE, pl - pr)), -rhor*(vn(2, j) - vn(1, j)))
+      mat = mat + area*(lambda_l + lambda_r)*tensor_product(norm, norm)
+      ! split_eps=4 : acoustic impedance rho a instead of lambda in the pressure-jump system
+      if (split_eps == 4) mat0 = mat0 + area*(aa(1, j)*rhol + aa(2, j)*rhor)*tensor_product(norm, norm)
+      ! split_eps=6 : strongest compression over the interior in-plane sub-faces (J6)
+      if (split_eps == 6 .and. re > 0 .and. .not. (boundary_2d .and. abs(norm(3)) > 1.0_DOUBLE - 1e-8_DOUBLE)) &
+        jmax = max(jmax, vn(1, j) - vn(2, j))
+      ! split_eps=5 : strongest acoustic wave pair reaching the node, |dp|/lambda_mean + |dv_n|
+      if (split_eps == 5 .and. re > 0) then
+        smax = max(smax, abs(pr - pl)/(0.5_DOUBLE*(lambda_l + lambda_r)) + abs(vn(2, j) - vn(1, j)))
+        amax = max(amax, aa(1, j), aa(2, j))
+      end if
+      vbar = (lambda_l*vn(1, j) + lambda_r*vn(2, j) - (pr - pl))/(lambda_l + lambda_r)
+      rhs_v = rhs_v + area*(lambda_l + lambda_r)*vbar*norm
+      vbar = (- (pr - pl))/(lambda_l + lambda_r)
+      rhs_dp = rhs_dp + area*(lambda_l + lambda_r)*vbar*norm
+
+      invlamb = (1.0_DOUBLE/lambda_l + 1.0_DOUBLE/lambda_r)
+      pbar = (pl/lambda_l + pr/lambda_r - (vn(2, j) - vn(1, j)))/invlamb
+      if (re > 0) then
+        pp = pp + area*invlamb*pbar
+        pp_den = pp_den + area*invlamb
+      else
+        pp = pp + 0.5_DOUBLE*area*invlamb*pbar
+        pp_den = pp_den + 0.5_DOUBLE*area*invlamb
+      end if
+      ! v_n jump, area mean over the in-plane sub-faces (lambda cancels, as in v_dp)
+      if (.not. (boundary_2d .and. abs(norm(3)) > 1.0_DOUBLE - 1e-8_DOUBLE)) then
+        div_v = div_v + area*(vn(2, j) - vn(1, j))
+        div_den = div_den + area
+      end if
+
+      ! a z sub-face of a fake-2D mesh is inert and must not set the minimum area
+      if (re > 0 .and. .not. (boundary_2d .and. abs(norm(3)) > 1.0_DOUBLE - 1e-8_DOUBLE)) &
+        min_apf = min(min_apf, area)
+    end do
+
+    call inv_lapack(3, mat)
+    vp(:, id_vert) = matmul(mat, rhs_v)
+    pp = pp/pp_den
+
+    corr = 0.0_DOUBLE
+    if (split_eps == 1 .or. split_eps == 2 .or. split_eps == 4 .or. split_eps == 6) then
+      a_p = 0.0_DOUBLE
+      do j = 1, mesh%vert(id_vert)%n_sub_elems_neigh
+        id_sub_elem = mesh%vert(id_vert)%sub_elem_neigh(j)
+        id_elem = mesh%sub_elem(id_sub_elem)%mesh_elem
+        sol_w = conserv_to_primit(sol(:, id_elem))
+        if (second_order) sol_w = sol_w + matmul(transpose(grad(:, :, id_elem)), &
+          mesh%vert(id_vert)%coord - mesh%elem(id_elem)%coord)
+        a_p = a_p + mesh%sub_elem(id_sub_elem)%volume*sound_speed_w(sol_w)
+      end do
+      a_p = a_p/mesh%vert(id_vert)%volume
+      ! both jump parts are velocities: v_dp = M^-1 sum A (-dp) n carries ~dp/(2 lambda), v_dv ~ dv/2
+      if (split_eps == 4) then
+        call inv_lapack(3, mat0)
+        grad_p = matmul(mat0, rhs_dp)
+      else
+        grad_p = matmul(mat, rhs_dp)
+      end if
+      div_v = 0.5_DOUBLE*div_v/div_den
+      if (split_eps == 6) then
+        ! wave strengths (no 1/2) of the velocity and pressure jumps, capped, + strongest compression
+        corr = min(2.0_DOUBLE*(abs(div_v) + norm2(grad_p)), a_p) + jmax
+      else if (split_eps == 1) then
+        corr = min(max(-div_v, norm2(grad_p), 0.0_DOUBLE), a_p)
+      else
+        corr = min(abs(div_v) + norm2(grad_p), a_p)
+      end if
+    end if
+
+    if (split_eps == 5) corr = min(smax, amax)
+    if (split_eps /= 3) cf = corr
+    ! pass 2 : nodal state of the advection (interior sub-faces)
+    sol_p = 0.0_DOUBLE
+    sum_w = 0.0_DOUBLE
+    do j = 1, nsfn
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      if (mesh%sub_face(id_sub_face)%right_elem_neigh <= 0) cycle
+      area = mesh%sub_face(id_sub_face)%area
+      lambda = max(1e-8_DOUBLE, -vn(1, j), vn(2, j)) + cf(j)
+      u_bar = sol_c(:, 1, j)*0.5_DOUBLE*(1.0_DOUBLE + vn(1, j)/lambda) &
+        + sol_c(:, 2, j)*0.5_DOUBLE*(1.0_DOUBLE - vn(2, j)/lambda)
+      if (iso) then
+        wpcf = min_apf/area
+        sol_p = sol_p + area*wpcf*lambda*u_bar
+        sum_w = sum_w + area*wpcf*lambda
+      else
+        sol_p = sol_p + area*lambda*u_bar
+        sum_w = sum_w + area*lambda
+      end if
+    end do
+    sol_p = sol_p/sum_w
+
+    ! pass 3 : advection + Lagrange fluxes
+    do j = 1, nsfn
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      re = mesh%sub_face(id_sub_face)%right_elem_neigh
+      lse = mesh%sub_face(id_sub_face)%left_sub_elem_neigh
+      if (mesh%sub_elem(lse)%mesh_vert /= id_vert) cycle
+      lse_loc = mesh%sub_elem(lse)%id_loc_around_node
+      rse = mesh%sub_face(id_sub_face)%right_sub_elem_neigh
+      norm = mesh%sub_face(id_sub_face)%norm
+      area = mesh%sub_face(id_sub_face)%area
+
+      if (iso) then
+        rhom = 0.5_DOUBLE*(sol_w_lr(1, 1, j) + sol_w_lr(1, 2, j))
+        am = 0.5_DOUBLE*(aa(1, j) + aa(2, j))
+        vm = 0.5_DOUBLE*(vn(2, j) + vn(1, j)) - 0.5_DOUBLE/(rhom*am)*(sol_w_lr(5, 2, j) - sol_w_lr(5, 1, j))
+        u_bar = 0.5_DOUBLE*(sol_c(:, 2, j) + sol_c(:, 1, j))
+        ff = vm*u_bar - 0.5_DOUBLE*abs(vm)*(sol_c(:, 2, j) - sol_c(:, 1, j))
+      else
+        ff = 0.5_DOUBLE*(vn(2, j)*sol_c(:, 2, j) + vn(1, j)*sol_c(:, 1, j)) &
+          - 0.5_DOUBLE*(sol_c(:, 2, j) - sol_c(:, 1, j))*max(abs(vn(2, j)), abs(vn(1, j)))
+      end if
+      if (re > 0) then
+        lambda = max(1e-8_DOUBLE, -vn(1, j), vn(2, j)) + cf(j)
+        f_l = sol_c(:, 1, j)*vn(1, j) - lambda*(sol_p - sol_c(:, 1, j))
+        f_r = sol_c(:, 2, j)*vn(2, j) + lambda*(sol_p - sol_c(:, 2, j))
+        if (iso) then
+          wpcf = min_apf/area*1.0_DOUBLE/3.0_DOUBLE
+          f_l = wpcf*f_l + (1.0_DOUBLE - wpcf)*ff
+          f_r = wpcf*f_r + (1.0_DOUBLE - wpcf)*ff
+        end if
+      else
+        f_l = ff
+        f_r = ff
+      end if
+
+      ! Lagrange LVPPP : nodal pressure and velocity, inert on the z sub-faces of a fake-2D mesh
+      flag(1) = 0.0_DOUBLE
+      flag(2:4) = pp*norm
+      flag(5) = dot_product(pp*vp(:, id_vert), norm)
+      if (boundary_2d .and. abs(norm(3)) > 1e-3) flag = 0.0_DOUBLE
+
+      ! time step : convective + acoustic speed + advection eps
+      lambda = max(1e-8_DOUBLE, -vn(1, j), vn(2, j)) + max(aa(1, j), aa(2, j)) + cf(j)
+      sum_lambda_vert(lse_loc) = sum_lambda_vert(lse_loc) + area*lambda
+      flux_sum_vert(:, lse_loc) = flux_sum_vert(:, lse_loc) + area*(f_l + flag)
+      if (rse <= 0) cycle
+      if (mesh%sub_elem(rse)%mesh_vert /= id_vert) cycle
+      rse_loc = mesh%sub_elem(rse)%id_loc_around_node
+      sum_lambda_vert(rse_loc) = sum_lambda_vert(rse_loc) + area*lambda
+      flux_sum_vert(:, rse_loc) = flux_sum_vert(:, rse_loc) - area*(f_r + flag)
+    end do
+  end subroutine compute_split_around_vert
 
   subroutine add_timedisc_and_solve(mesh, sol, rhs, diag, sum_lambda, &
       delta_sol, res, res_vect, num_procs, me, a1, a2, cfl, t, dt)

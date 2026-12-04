@@ -27,6 +27,8 @@ module ns_global_data_module
   !Mesh
   character(len=255) :: meshfile_path, meshfile
   logical :: rescale = .false.
+  ! WARNING: test-only (Gresho), not supported in NS. ZB_AM/AMISO lose mass/energy
+  ! conservation on z-periodic sub-faces (the twin node never adds -fplus).
   logical :: periodic_mesh = .FALSE.
   real(kind=DOUBLE) :: rescale_factor=1.0_QUAD
 
@@ -68,6 +70,8 @@ module ns_global_data_module
   ! Scheme integer IDs
   integer, parameter :: SCHEME_MULTI_POINT          = 1  ! "multi_point"
   integer, parameter :: SCHEME_MULTI_POINT_ISO      = 2  ! "multi_point_iso"
+  integer, parameter :: SCHEME_MULTI_POINT_SPLIT     = 80 ! "multi_point_split": ZB_AM_LVPPP in one pass
+  integer, parameter :: SCHEME_MULTI_POINT_SPLIT_ISO = 81 ! "multi_point_split_iso": ZB_AMISO_LVPPP in one pass
   integer, parameter :: SCHEME_THREE_WAVE           = 3  ! "three_wave"
   integer, parameter :: SCHEME_TWO_WAVE             = 4  ! "two_wave"
   integer, parameter :: SCHEME_MODIFIED_THREE_WAVE  = 5  ! "modified_three_wave"
@@ -155,6 +159,10 @@ module ns_global_data_module
   integer, parameter :: SCHEME_LAG_LVPPPEP   = 9   ! "LVPPPEP"   LVPPP + energie totale nodale e_p
   integer, parameter :: SCHEME_LAG_LVPPPESPP = 10  ! "LVPPPESPP" LVPPP + energie interne nodale eps_p
   integer, parameter :: SCHEME_LAG_LVPPPPVP  = 11  ! "LVPPPPVP"  LVPPP, energie pbar_f (v_p.n) par sous-face
+  integer, parameter :: SCHEME_LAG_LVPPPPV   = 12  ! "LVPPPPV"   LVPPP, energie (pv)_p.n, (pv)_p par sauts d energie totale
+  integer, parameter :: SCHEME_LAG_LVPPPPVI  = 13  ! "LVPPPPVI"  idem, (pv)_p par equilibre de l energie interne
+  integer, parameter :: SCHEME_LAG_LVPPPEPSP = 14  ! "LVPPPEPSP" LVPPPEP, energie interne nodale canonique (eps*_l = eps*_r = eps_p)
+  integer, parameter :: SCHEME_LAG_LVPPPEKP  = 15  ! "LVPPPEKP"  LVPPPEP, energie cinetique nodale (k*_l = k*_r = k_p)
   ! Runtime scheme selection (set by init_bc_flags)
   integer :: scheme_id = 0
   ! Pilotage par namelist du balayage ZB/WIP2. -1 = laisser le scheme_id decider.
@@ -272,11 +280,27 @@ module ns_global_data_module
   logical :: mpp_eps_diag = .FALSE.
   ! ZB_AM_* / ZB_AMISO_* : advection sans le eps (corr = 0 ; lambda = max(1e-8, -vnl, vnr))
   logical :: zb_adv_woeps = .FALSE.
+  ! ZB_AM/AMISO : + lam_j = max(0, -dv_n, sqrt(dp+/rho)) (LPP impedance / rho without a) ;
+  ! 0 off, 1 per sub-face, 2 nodal max over interior sub-faces (added to corr) ; 3/4 = 1/2 with max(0,-dv_n) only
+  ! 5/6 (AMISO) : nodal max(0,-dv_n) only in the 1D flux ff (5) / only in the nodal lambda (6)
+  ! 7/8 = 6/4 with max(0,-dv_n,|dp|/(lam_l+lam_r)), lam = LPP impedance (acoustic face velocity jump)
+  ! 9 = 7 with first-order (cell) states in the jumps
+  ! AR1D : 3/7 per sub-face, 4/8 nodal max, added to its lambda = max(|vn_l|,|vn_r|)
+  integer :: zb_adv_jump = 0
+  ! AMISO : where corr goes, 0 nodal lambda and 1D flux ff, 1 nodal lambda only, 2 ff only
+  integer :: zb_corr_target = 0
   ! ZB_AM_* / ZB_AMISO_* / WIP : forme du eps d advection (corr). 0 = defaut du code (A pour AM, D pour AMISO,
   ! Ducros pour WIP) ; 6 F eq.(15), 7 G eq.(13), 8 H eq.(14) de tex/wip.tex
+  ! ... 7 G, 9 S, 10/11 the divergence / pressure-gradient term of S alone (AMISO)
+  ! 12/13 (AM) : compute_corr2 jump forms E / A without h
   integer :: zb_corr_form = 0
-  ! DIAGNOSTIC only (asked by Vincent): corr = zb_corr_scale*corr in AM/AMISO after the form. 1 = code
-  real(kind=DOUBLE) :: zb_corr_scale = 1.0_DOUBLE
+  ! multi_point_split(_iso) advection eps, jump parts of the LVP / LPP nodal systems :
+  ! 0 none, 1 min(a, max(compression, |v_dp|)), 2 min(a, |v_dv| + |v_dp|), all capped by a_p,
+  ! 3 per face max(sqrt(dp+/rho_l), sqrt(dp-/rho_r), -dv_n) : jump parts of the three_wave lambda/rho
+  ! 4 as 2 with v_dp from the rho a (not lambda) weighted nodal system
+  ! 5 min(max_f a, max_f (|dp|/lambda_mean + |dv_n|)) over interior sub-faces : strongest acoustic waves
+  ! 6 (default) min(a_p, 2|v_dv| + 2|v_dp|) + max_f (-dv_n)+ : S t1 + J6 rebuilt from the nodal systems, no h
+  integer :: split_eps = 6
   ! corr forms of AM/AMISO: 1 = dimensionally corrected (default), 0 = legacy (reproduces bc7e1e62)
   integer :: zb_corr_dim = 1
   ! CFL number of the convex-combination argument in LOCAL time stepping: the point-implicit
@@ -378,7 +402,8 @@ contains
       zb_pivp, zb_ppus, zb_tang, vp_gcorr, zb_lag, &
       wip_diss, zb_pdiv, &
       local_time_step, ener_lambda_pos, ener_dump_sides, &
-      mpp_eps_diag, zb_adv_woeps, zb_corr_form, zb_corr_scale, zb_corr_dim, &
+      mpp_eps_diag, zb_adv_woeps, zb_adv_jump, zb_corr_target, &
+      zb_corr_form, zb_corr_dim, split_eps, &
       ener_theta, ener_internal, ener_pstar, &
       bc_style, boundary_2d, &
       write_residual, n_iter_residual, &
@@ -469,6 +494,10 @@ contains
       scheme_id = SCHEME_MULTI_POINT
     else if (t == "multi_point_iso") then
       scheme_id = SCHEME_MULTI_POINT_ISO
+    else if (t == "multi_point_split") then
+      scheme_id = SCHEME_MULTI_POINT_SPLIT
+    else if (t == "multi_point_split_iso") then
+      scheme_id = SCHEME_MULTI_POINT_SPLIT_ISO
     else if (t == "three_wave") then
       scheme_id = SCHEME_THREE_WAVE
     else if (t == "two_wave") then
@@ -590,6 +619,10 @@ contains
       if (t_lag == "LVPPPEP")   then; scheme_lag_id = SCHEME_LAG_LVPPPEP;   recognized = .true.; end if
       if (t_lag == "LVPPPESPP") then; scheme_lag_id = SCHEME_LAG_LVPPPESPP; recognized = .true.; end if
       if (t_lag == "LVPPPPVP")  then; scheme_lag_id = SCHEME_LAG_LVPPPPVP;  recognized = .true.; end if
+      if (t_lag == "LVPPPPV")   then; scheme_lag_id = SCHEME_LAG_LVPPPPV;   recognized = .true.; end if
+      if (t_lag == "LVPPPPVI")  then; scheme_lag_id = SCHEME_LAG_LVPPPPVI;  recognized = .true.; end if
+      if (t_lag == "LVPPPEPSP") then; scheme_lag_id = SCHEME_LAG_LVPPPEPSP; recognized = .true.; end if
+      if (t_lag == "LVPPPEKP")  then; scheme_lag_id = SCHEME_LAG_LVPPPEKP;  recognized = .true.; end if
       if (.not. recognized) then
         print *, "ERROR: ZB Lagrange unrecognized: '", trim(t_lag), "'"
         error stop

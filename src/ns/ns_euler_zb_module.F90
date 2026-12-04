@@ -732,7 +732,7 @@ contains
       nsen, sum_lambda_vert, flux_sum_vert, &
       second_order, id_vert)
     use ns_global_data_module, only: bc_style, scheme, &
-      exclude_bound_vert, boundary_2d
+      exclude_bound_vert, boundary_2d, zb_adv_jump
     use linear_solver_module
     use mpi
     implicit none
@@ -752,11 +752,13 @@ contains
     integer(kind=ENTIER) :: le, re, lse, rse, lse_loc, rse_loc
     real(kind=DOUBLE), dimension(3) :: norm
 
-    real(kind=DOUBLE) :: vnl, vnr, al, ar, lambda, corr, corr_check, am, vm, machm
+    real(kind=DOUBLE) :: vnl, vnr, al, ar, lambda, corr, corr_check, am, vm, machm, cj
     real(kind=DOUBLE), dimension(5) :: sol_l, sol_r
     real(kind=DOUBLE), dimension(5) :: sol_w_l, sol_w_r, fminus, fplus
 
     rse_loc = 0
+    cj = 0.0_DOUBLE
+    if (zb_adv_jump == 4 .or. zb_adv_jump == 8) cj = node_jump_speed(mesh, id_vert, sol, grad, second_order)
     do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
       id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
       le = mesh%sub_face(id_sub_face)%left_elem_neigh
@@ -783,7 +785,8 @@ contains
 
       machm = vm/am
 
-      lambda = max(1e-8_DOUBLE, abs(vnl), abs(vnr))
+      lambda = max(1e-8_DOUBLE, abs(vnl), abs(vnr)) + cj
+      if (zb_adv_jump == 3 .or. zb_adv_jump == 7) lambda = lambda + jump_speed(sol_w_l, sol_w_r, norm)
       !lambda = max(1e-8_DOUBLE, abs(vnl), abs(vnr)) + am
       !lambda = max(1e-8_DOUBLE, abs(vnl), abs(vnr), abs(vm))
       sol_l = primit_to_conserv(sol_w_l)
@@ -953,7 +956,7 @@ contains
       nsen, u_vert, sum_lambda_vert, flux_sum_vert, &
       second_order, id_vert, h_p)
     use ns_global_data_module, only: bc_style, scheme, &
-      exclude_bound_vert, boundary_2d, zb_adv_woeps, zb_corr_form, zb_corr_scale
+      exclude_bound_vert, boundary_2d, zb_adv_woeps, zb_corr_form, zb_adv_jump
     use linear_solver_module
     use mpi
     implicit none
@@ -985,10 +988,12 @@ contains
     ! F = eq. (15) saut de pression normalise, H = eq. (14) Ducros (tex/wip.tex)
     if (zb_corr_form == 6) call compute_corr_pressure(mesh, id_vert, sol, grad, corr, second_order)
     if (zb_corr_form == 8) call compute_corr_ducros(mesh, id_vert, sol, grad, corr, second_order)
-    ! zb_corr_scale : DIAGNOSTIC (not a scheme parameter), applied after every saturation
-    corr = zb_corr_scale*corr
+    ! 12 / 13 : jump-only eps of the nodal systems (compute_corr2 E / A without h)
+    if (zb_corr_form == 12) call compute_corr2(mesh, id_vert, sol, grad, corr, second_order, 5)
+    if (zb_corr_form == 13) call compute_corr2(mesh, id_vert, sol, grad, corr, second_order, 1)
     ! zb_adv_woeps : advection sans le eps (corr nul partout, comme WIP2_woeps)
     if (zb_adv_woeps) corr = 0.0_DOUBLE
+    if (any(zb_adv_jump == [2, 4, 8])) corr = corr + node_jump_speed(mesh, id_vert, sol, grad, second_order)
     u_vert = 0.0_DOUBLE
 
     sol_p = 0.0_DOUBLE
@@ -1008,6 +1013,7 @@ contains
       ar = sound_speed_w(sol_w_r)
 
       lambda = max(1e-8_DOUBLE, -vnl, vnr)+corr
+      if (zb_adv_jump == 1 .or. zb_adv_jump == 3) lambda = lambda + jump_speed(sol_w_l, sol_w_r, norm)
       !lambda = max(1e-8_DOUBLE, -vnl, vnr)
 
       sol_l = primit_to_conserv(sol_w_l)
@@ -1044,6 +1050,7 @@ contains
       ar = sound_speed_w(sol_w_r)
 
       lambda = max(1e-8_DOUBLE, -vnl, vnr)+corr
+      if (zb_adv_jump == 1 .or. zb_adv_jump == 3) lambda = lambda + jump_speed(sol_w_l, sol_w_r, norm)
       !lambda = max(1e-8_DOUBLE, -vnl, vnr)
 
       sol_l = primit_to_conserv(sol_w_l)
@@ -1082,7 +1089,8 @@ contains
       nsen, u_vert, sum_lambda_vert, flux_sum_vert, &
       second_order, id_vert, h_p)
     use ns_global_data_module, only: bc_style, scheme, &
-      exclude_bound_vert, boundary_2d, zb_adv_woeps, zb_corr_form, zb_corr_scale
+      exclude_bound_vert, boundary_2d, zb_adv_woeps, zb_corr_form, &
+      zb_adv_jump, zb_corr_target
     use linear_solver_module
     use mpi
     implicit none
@@ -1104,7 +1112,7 @@ contains
     integer(kind=ENTIER) :: le, re, lse, rse, lse_loc, rse_loc
     real(kind=DOUBLE), dimension(3) :: norm
 
-    real(kind=DOUBLE) :: sum_area, vnl, vnr, al, ar, lambda, corr
+    real(kind=DOUBLE) :: sum_area, vnl, vnr, al, ar, lambda, corr, cj, corr_l, corr_f
     real(kind=DOUBLE) :: wpcf, min_apf, pr, pl, rhol, rhor
     real(kind=DOUBLE), dimension(5) :: sol_p, sol_l, sol_r, u_bar, ff, sol_m
     real(kind=DOUBLE), dimension(5) :: sol_w_l, sol_w_r, fminus, fplus
@@ -1133,11 +1141,19 @@ contains
     if (zb_corr_form == 6) call compute_corr_pressure(mesh, id_vert, sol, grad, corr, second_order)
     if (zb_corr_form == 7) call compute_corr(mesh, id_vert, sol, grad, corr, h_p, second_order, 7)
     if (zb_corr_form == 9) call compute_corr(mesh, id_vert, sol, grad, corr, h_p, second_order, 9)
+    if (zb_corr_form == 10 .or. zb_corr_form == 11) &
+      call compute_corr(mesh, id_vert, sol, grad, corr, h_p, second_order, zb_corr_form)
     if (zb_corr_form == 8) call compute_corr_ducros(mesh, id_vert, sol, grad, corr, second_order)
-    ! zb_corr_scale : DIAGNOSTIC (not a scheme parameter), applied after every saturation
-    corr = zb_corr_scale*corr
     ! zb_adv_woeps : corr nul, donc ni dans lambda ni dans le melange isotrope ff
     if (zb_adv_woeps) corr = 0.0_DOUBLE
+    if (any(zb_adv_jump == [2, 4, 8])) corr = corr + node_jump_speed(mesh, id_vert, sol, grad, second_order)
+    corr_l = corr
+    corr_f = corr
+    if (zb_corr_target == 2) corr_l = 0.0_DOUBLE
+    if (zb_corr_target == 1) corr_f = 0.0_DOUBLE
+    cj = 0.0_DOUBLE
+    if (any(zb_adv_jump == [5, 6, 7])) cj = node_jump_speed(mesh, id_vert, sol, grad, second_order)
+    if (zb_adv_jump == 9) cj = node_jump_speed(mesh, id_vert, sol, grad, .false.)
 
     sol_p = 0.0_DOUBLE
     sum_area = 0.0_DOUBLE
@@ -1155,7 +1171,9 @@ contains
       al = sound_speed_w(sol_w_l)
       ar = sound_speed_w(sol_w_r)
 
-      lambda = max(1e-8_DOUBLE, -vnl, vnr)+corr
+      lambda = max(1e-8_DOUBLE, -vnl, vnr)+corr_l
+      if (zb_adv_jump == 1 .or. zb_adv_jump == 3) lambda = lambda + jump_speed(sol_w_l, sol_w_r, norm)
+      if (any(zb_adv_jump == [6, 7, 9])) lambda = lambda + cj
       !lambda = max(1e-8_DOUBLE, -vnl, vnr)
 
       sol_l = primit_to_conserv(sol_w_l)
@@ -1197,7 +1215,9 @@ contains
       pr = sol_w_r(5)
       ar = sound_speed_w(sol_w_r)
 
-      lambda = max(1e-8_DOUBLE, -vnl, vnr)+corr
+      lambda = max(1e-8_DOUBLE, -vnl, vnr)+corr_l
+      if (zb_adv_jump == 1 .or. zb_adv_jump == 3) lambda = lambda + jump_speed(sol_w_l, sol_w_r, norm)
+      if (any(zb_adv_jump == [6, 7, 9])) lambda = lambda + cj
       !lambda = max(1e-8_DOUBLE, -vnl, vnr)
 
       sol_l = primit_to_conserv(sol_w_l)
@@ -1211,7 +1231,13 @@ contains
       !vm = (lambda*(vnr+vnl) - (pr-pl))/(2.0_DOUBLE*lambda)
       vm = 0.5_DOUBLE*(vnr+vnl) - 0.5_DOUBLE/(rhom*am)*(pr-pl)
       sol_m = 0.5_DOUBLE*(sol_r+sol_l)
-      ff = vm*sol_m - 0.5_DOUBLE*(abs(vm)+corr)*(sol_r-sol_l)
+      if (zb_adv_jump == 1 .or. zb_adv_jump == 3) then
+        ff = vm*sol_m - 0.5_DOUBLE*(abs(vm)+corr_f+jump_speed(sol_w_l, sol_w_r, norm))*(sol_r-sol_l)
+      else if (zb_adv_jump == 5) then
+        ff = vm*sol_m - 0.5_DOUBLE*(abs(vm)+corr_f+cj)*(sol_r-sol_l)
+      else
+        ff = vm*sol_m - 0.5_DOUBLE*(abs(vm)+corr_f)*(sol_r-sol_l)
+      end if
 
       if( re > 0 ) then
         wpcf = min_apf/mesh%sub_face(id_sub_face)%area * 1.0_DOUBLE/3.0_DOUBLE
@@ -1244,6 +1270,50 @@ contains
       end if
     end do
   end subroutine compute_rhs_around_vert_AMISO
+
+  ! Lagrangian shock impedance of compute_nodal_pressure_LPP divided by rho, WITHOUT the sound speed
+  pure function jump_speed(wl, wr, norm) result(lj)
+    use ns_global_data_module, only: zb_adv_jump
+    real(kind=DOUBLE), dimension(5), intent(in) :: wl, wr
+    real(kind=DOUBLE), dimension(3), intent(in) :: norm
+    real(kind=DOUBLE) :: lj, dv, lam_l, lam_r
+    dv = dot_product(wr(2:4) - wl(2:4), norm)
+    if (zb_adv_jump >= 7) then
+      lam_l = max(sound_speed_w(wl)*wl(1), sqrt(wl(1)*max(0.0_DOUBLE, wr(5) - wl(5))), -wl(1)*dv)
+      lam_r = max(sound_speed_w(wr)*wr(1), sqrt(wr(1)*max(0.0_DOUBLE, wl(5) - wr(5))), -wr(1)*dv)
+      lj = max(0.0_DOUBLE, -dv, abs(wr(5) - wl(5))/(lam_l + lam_r))
+    else if (zb_adv_jump >= 3) then
+      lj = max(0.0_DOUBLE, -dv)
+    else
+      lj = max(0.0_DOUBLE, -dv, sqrt(max(0.0_DOUBLE, wr(5) - wl(5))/wl(1)), &
+        sqrt(max(0.0_DOUBLE, wl(5) - wr(5))/wr(1)))
+    end if
+  end function jump_speed
+
+  ! max of jump_speed over the interior sub-faces of the node (boundary_2d z-faces excluded)
+  function node_jump_speed(mesh, id_vert, sol, grad, second_order) result(lj)
+    use ns_global_data_module, only: boundary_2d
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: id_vert
+    real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
+    real(kind=DOUBLE), dimension(:, :, :), intent(in) :: grad
+    logical, intent(in) :: second_order
+    real(kind=DOUBLE) :: lj
+    integer(kind=ENTIER) :: j, id_sub_face, le, re
+    real(kind=DOUBLE), dimension(3) :: norm
+    real(kind=DOUBLE), dimension(5) :: wl, wr
+    lj = 0.0_DOUBLE
+    do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      le = mesh%sub_face(id_sub_face)%left_elem_neigh
+      re = mesh%sub_face(id_sub_face)%right_elem_neigh
+      norm = mesh%sub_face(id_sub_face)%norm
+      if (re <= 0) cycle
+      if (boundary_2d .and. abs(norm(3)) > 1.0_DOUBLE - 1e-8_DOUBLE) cycle
+      call reconstruct_lr_w(mesh, sol, grad, id_vert, id_sub_face, le, re, second_order, wl, wr)
+      lj = max(lj, jump_speed(wl, wr, norm))
+    end do
+  end function node_jump_speed
 
   function compute_length(mesh, id_vert) result(h_p)
     use ns_global_data_module, only: boundary_2d
@@ -1498,6 +1568,10 @@ contains
       case (9)      ! S : G with the SUM of its two indicators instead of the max
         corr = min(1.0_DOUBLE, max(0.0_DOUBLE, h_p(id_vert)*abs(div_v)/a_p &
           + h_p(id_vert)*norm2(grad_p)/(rho_p*a_p**2)))*a_p
+      case (10)     ! S, divergence term alone
+        corr = min(1.0_DOUBLE, h_p(id_vert)*abs(div_v)/a_p)*a_p
+      case (11)     ! S, pressure-gradient term alone
+        corr = min(1.0_DOUBLE, h_p(id_vert)*norm2(grad_p)/(rho_p*a_p**2))*a_p
       end select
     else if (present(form)) then
       select case (form)
@@ -1514,6 +1588,10 @@ contains
       case (9)      ! S : G with the SUM of its two indicators instead of the max
         corr = min(1.0_DOUBLE, max(0.0_DOUBLE, h_p(id_vert)*abs(div_v)/a_p &
           + h_p(id_vert)*norm2(grad_p)/(rho_p*a_p**2)))*a_p
+      case (10)     ! S, divergence term alone
+        corr = min(1.0_DOUBLE, h_p(id_vert)*abs(div_v)/a_p)*a_p
+      case (11)     ! S, pressure-gradient term alone
+        corr = min(1.0_DOUBLE, h_p(id_vert)*norm2(grad_p)/(rho_p*a_p**2))*a_p
       end select
     end if
   end subroutine compute_corr
@@ -2440,8 +2518,9 @@ contains
   !   (pv)*_l = p_l u_l - lambda_l (X_p - X_l),  (pv)*_r = p_r u_r + lambda_r (X_p - X_r),
   ! X_p telescopique sur les sous-faces interieures hors faces z (donc conservatif au noeud),
   ! lambda = celui de compute_nodal_pressure_LPP. Bord et faces z : comme LVPPP.
+  ! xmode : 0 X=e (e*=e_p) ; 1 X=eps sans glissement ; 2 X=e-|v*_c|^2/2 (eps*=eps_p) ; 3 X=e-eps*_c (k*=k_p)
   subroutine compute_rhs_around_vert_LVPPPEP(mesh, sol, grad, &
-      nsen, flux_sum_vert, id_vert, vp, second_order, internal)
+      nsen, flux_sum_vert, id_vert, vp, second_order, xmode)
     use ns_global_data_module, only: boundary_2d
     implicit none
 
@@ -2452,13 +2531,14 @@ contains
     integer(kind=ENTIER), intent(in) :: nsen
     real(kind=DOUBLE), dimension(5, nsen), intent(inout) :: flux_sum_vert
     integer(kind=ENTIER), intent(in) :: id_vert
-    logical, intent(in) :: second_order, internal
+    logical, intent(in) :: second_order
+    integer, intent(in) :: xmode
 
     integer(kind=ENTIER) :: j, id_sub_face, le, re, lse, rse, lse_loc, rse_loc, pass
     real(kind=DOUBLE), dimension(3) :: norm
     real(kind=DOUBLE), dimension(5) :: sol_w_l, sol_w_r, u_l, u_r, fminus, fplus
     real(kind=DOUBLE) :: pp, rhol, rhor, vnl, vnr, pl, pr, al, ar, lambda_l, lambda_r
-    real(kind=DOUBLE) :: x_l, x_r, x_p, num, den
+    real(kind=DOUBLE) :: x_l, x_r, x_p, num, den, d_l, d_r
     logical :: inner
 
     rse_loc = 0
@@ -2486,9 +2566,20 @@ contains
         u_r = primit_to_conserv(sol_w_r)
         x_l = u_l(5)/rhol
         x_r = u_r(5)/rhor
-        if (internal) then
+        if (xmode == 1 .or. xmode == 2) then
           x_l = x_l - 0.5_DOUBLE*dot_product(sol_w_l(2:4), sol_w_l(2:4))
           x_r = x_r - 0.5_DOUBLE*dot_product(sol_w_r(2:4), sol_w_r(2:4))
+        end if
+        if (xmode == 2) then
+          ! acoustic star velocity v*_c = v_c + d_c n of each side at p* = p_p
+          d_l = (pl - pp)/lambda_l
+          d_r = (pp - pr)/lambda_r
+          x_l = x_l - vnl*d_l - 0.5_DOUBLE*d_l**2
+          x_r = x_r - vnr*d_r - 0.5_DOUBLE*d_r**2
+        else if (xmode == 3) then
+          ! X = k_c - (p_p^2 - p_c^2)/(2 lam_c^2) = e_c - eps*_c
+          x_l = 0.5_DOUBLE*dot_product(sol_w_l(2:4), sol_w_l(2:4)) - (pp**2 - pl**2)/(2.0_DOUBLE*lambda_l**2)
+          x_r = 0.5_DOUBLE*dot_product(sol_w_r(2:4), sol_w_r(2:4)) - (pp**2 - pr**2)/(2.0_DOUBLE*lambda_r**2)
         end if
 
         if (pass == 1) then
@@ -2587,6 +2678,124 @@ contains
       end if
     end do
   end subroutine compute_rhs_around_vert_LVPPPPVP
+
+  ! (pv)_p nodal vector, port of the Lagrangian vp_pp_pvp. internal=.false. ('god'): N (pv)_p = sum w/lam
+  ! (pv)bar_f n, (pv)bar_f from the total energy jumps ; internal=.true. ('bal'): sub-cell internal energy balance
+  subroutine compute_nodal_pv_LPV(mesh, id_vert, sol, grad, pp, pvp, internal, second_order)
+    use ns_global_data_module, only : gamma
+    use linear_solver_module
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: id_vert
+    real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
+    real(kind=DOUBLE), dimension(:, :, :), intent(in) :: grad
+    real(kind=DOUBLE), intent(in) :: pp
+    real(kind=DOUBLE), dimension(3), intent(out) :: pvp
+    logical, intent(in) :: internal, second_order
+
+    integer(kind=ENTIER) :: j, le, re, id_sub_face
+    real(kind=DOUBLE) :: lambda_l, lambda_r, invlamb, wf, pvbar, el, er
+    real(kind=DOUBLE) :: vnl, vnr, al, ar, rhol, rhor, pl, pr
+    real(kind=DOUBLE), dimension(3) :: norm, rhs
+    real(kind=DOUBLE), dimension(5) :: sol_w_l, sol_w_r
+    real(kind=DOUBLE), dimension(3,3) :: mat
+
+    mat = 0.0_DOUBLE
+    rhs = 0.0_DOUBLE
+    do j=1, mesh%vert(id_vert)%n_sub_faces_neigh
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      le = mesh%sub_face(id_sub_face)%left_elem_neigh
+      re = mesh%sub_face(id_sub_face)%right_elem_neigh
+      norm = mesh%sub_face(id_sub_face)%norm
+      call reconstruct_lr_w(mesh, sol, grad, id_vert, id_sub_face, le, re, &
+        second_order, sol_w_l, sol_w_r)
+
+      rhol = sol_w_l(1)
+      vnl = dot_product(sol_w_l(2:4), norm)
+      pl = sol_w_l(5)
+      al = sound_speed_w(sol_w_l)
+      rhor = sol_w_r(1)
+      vnr = dot_product(sol_w_r(2:4), norm)
+      pr = sol_w_r(5)
+      ar = sound_speed_w(sol_w_r)
+
+      ! same impedances and boundary half-weight as compute_nodal_pressure_LPP
+      lambda_l = max(al*rhol, sqrt(rhol*max(0.0_DOUBLE, pr - pl)), -rhol*(vnr - vnl))
+      lambda_r = max(ar*rhor, sqrt(rhor*max(0.0_DOUBLE, pl - pr)), -rhor*(vnr - vnl))
+      invlamb = 1.0_DOUBLE/lambda_l + 1.0_DOUBLE/lambda_r
+      wf = mesh%sub_face(id_sub_face)%area
+      if (re <= 0) wf = 0.5_DOUBLE*wf
+
+      if (internal) then
+        mat = mat + 2.0_DOUBLE*wf*tensor_product(norm, norm)
+        rhs = rhs + wf*(vnl + vnr)*norm
+      else
+        ! specific total energies (Lagrangian jump form)
+        el = pl/((gamma - 1.0_DOUBLE)*rhol) + 0.5_DOUBLE*dot_product(sol_w_l(2:4), sol_w_l(2:4))
+        er = pr/((gamma - 1.0_DOUBLE)*rhor) + 0.5_DOUBLE*dot_product(sol_w_r(2:4), sol_w_r(2:4))
+        pvbar = (pl*vnl/lambda_l + pr*vnr/lambda_r - (er - el))/invlamb
+        mat = mat + wf*invlamb*tensor_product(norm, norm)
+        rhs = rhs + wf*invlamb*pvbar*norm
+      end if
+    end do
+    if (internal) rhs = pp*rhs
+
+    call inv_lapack(3, mat)
+    pvp = matmul(mat, rhs)
+  end subroutine compute_nodal_pv_LPV
+
+  ! LVPPPPV / LVPPPPVI : LVPPP (p_p n in momentum) with the energy flux (pv)_p.n
+  subroutine compute_rhs_around_vert_LVPPPPV(mesh, sol, grad, &
+      nsen, flux_sum_vert, id_vert, vp, second_order, internal)
+    use ns_global_data_module, only: boundary_2d
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
+    real(kind=DOUBLE), dimension(3, mesh%n_vert), intent(inout) :: vp
+    real(kind=DOUBLE), dimension(:, :, :), intent(in) :: grad
+    integer(kind=ENTIER), intent(in) :: nsen
+    real(kind=DOUBLE), dimension(5, nsen), intent(inout) :: flux_sum_vert
+    integer(kind=ENTIER), intent(in) :: id_vert
+    logical, intent(in) :: second_order, internal
+
+    integer(kind=ENTIER) :: j, id_sub_face, lse, rse, lse_loc, rse_loc
+    real(kind=DOUBLE), dimension(3) :: norm, pvp
+    real(kind=DOUBLE) :: pp
+    real(kind=DOUBLE), dimension(5) :: fminus
+
+    rse_loc = 0
+    call compute_nodal_velocity_LVP(mesh, id_vert, sol, grad, vp(:,id_vert), second_order)
+    call compute_nodal_pressure_LPP(mesh, id_vert, sol, grad, pp, second_order)
+    call compute_nodal_pv_LPV(mesh, id_vert, sol, grad, pp, pvp, internal, second_order)
+
+    do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      lse = mesh%sub_face(id_sub_face)%left_sub_elem_neigh
+      lse_loc = mesh%sub_elem(lse)%id_loc_around_node
+      rse = mesh%sub_face(id_sub_face)%right_sub_elem_neigh
+      if( rse > 0 ) then
+        rse_loc = mesh%sub_elem(rse)%id_loc_around_node
+      end if
+      norm = mesh%sub_face(id_sub_face)%norm
+
+      fminus(1) = 0.0_DOUBLE
+      fminus(2:4) = pp*norm
+      fminus(5) = dot_product(pvp, norm)
+      if( boundary_2d &
+        .and. abs(mesh%sub_face(id_sub_face)%norm(3)) > 1e-3 ) fminus = 0.0_DOUBLE
+
+      if (mesh%sub_elem(lse)%mesh_vert == id_vert) then
+        flux_sum_vert(:, lse_loc) = flux_sum_vert(:, lse_loc) + mesh%sub_face(id_sub_face)%area*fminus
+        if (rse > 0) then
+        if (mesh%sub_elem(rse)%mesh_vert == id_vert) then
+          flux_sum_vert(:, rse_loc) = flux_sum_vert(:, rse_loc) - mesh%sub_face(id_sub_face)%area*fminus
+        end if
+        end if
+      end if
+    end do
+  end subroutine compute_rhs_around_vert_LVPPPPV
 
   subroutine compute_rhs_around_vert_LS1D(mesh, sol, grad, &
       nsen, flux_sum_vert, &
