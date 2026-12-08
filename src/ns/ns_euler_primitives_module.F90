@@ -8,6 +8,7 @@ module ns_euler_primitives_module
   integer :: tb_nr = 0, tb_ne = 0
   real(kind=DOUBLE) :: tb_lr0, tb_dlr, tb_le0, tb_dle
   real(kind=DOUBLE), dimension(:, :, :), allocatable :: tb
+  real(kind=DOUBLE), parameter :: LN10 = 2.302585092994045684_DOUBLE
 
 contains
   pure function primit_to_conserv(w) result(u)
@@ -49,10 +50,18 @@ contains
     implicit none
 
     real(kind=DOUBLE), dimension(5), intent(in) :: w
-    real(kind=DOUBLE) :: a
+    real(kind=DOUBLE) :: a, wr, we
+    integer :: i, j
 
     if (eos_type == 1) then
-      a = tb_interp(3, w(1), eos_e_from_p(w(1), w(5)))
+      if (w(1) <= 0.0_DOUBLE .or. w(5) <= 0.0_DOUBLE) then
+        a = tb_interp(3, w(1), eos_e_from_p(w(1), w(5)))
+        return
+      end if
+      ! a interpole a la position de l'inversion : pas de relocalisation en (rho, e)
+      call eos_invert_p(w(1), w(5), i, j, wr, we)
+      a = exp((1 - wr)*((1 - we)*tb(3, i, j) + we*tb(3, i, j + 1)) &
+        + wr*((1 - we)*tb(3, i + 1, j) + we*tb(3, i + 1, j + 1)))
       return
     end if
     a = sqrt(gamma*w(5)/w(1))
@@ -284,31 +293,46 @@ contains
   end function eos_p
 
   ! inverse exacte de l'interpolant : ln p est lineaire en log10 e dans chaque maille
+  ! sortie : maille (i, j) et poids (wr, we) de (rho, e(p)), comme tb_locate
+  pure subroutine eos_invert_p(rho, p, i, j, wr, we)
+    implicit none
+    real(kind=DOUBLE), intent(in) :: rho, p
+    integer, intent(out) :: i, j
+    real(kind=DOUBLE), intent(out) :: wr, we
+    real(kind=DOUBLE) :: xr, lp, c0, c1
+    integer :: jhi, jm
+
+    xr = (log10(rho) - tb_lr0)/tb_dlr
+    i = min(max(int(floor(xr)), 0), tb_nr - 2) + 1
+    wr = xr - (i - 1)
+    lp = log(p)
+    j = 1; jhi = tb_ne
+    do while (jhi - j > 1)
+      jm = (j + jhi)/2
+      if ((1 - wr)*tb(1, i, jm) + wr*tb(1, i + 1, jm) > lp) then
+        jhi = jm
+      else
+        j = jm
+      end if
+    end do
+    c0 = (1 - wr)*tb(1, i, j) + wr*tb(1, i + 1, j)
+    c1 = (1 - wr)*tb(1, i, j + 1) + wr*tb(1, i + 1, j + 1)
+    we = (lp - c0)/(c1 - c0)
+  end subroutine eos_invert_p
+
   pure function eos_e_from_p(rho, p) result(e)
     use ns_global_data_module, only: gamma
     implicit none
     real(kind=DOUBLE), intent(in) :: rho, p
-    real(kind=DOUBLE) :: e, wr, we, lp, c0, c1
-    integer :: i, j, jlo, jhi, jm
+    real(kind=DOUBLE) :: e, wr, we
+    integer :: i, j
 
     if (p <= 0.0_DOUBLE .or. rho <= 0.0_DOUBLE) then
       e = p/((gamma - 1.0_DOUBLE)*rho)
       return
     end if
-    call tb_locate(rho, 10.0_DOUBLE**tb_le0, i, j, wr, we)
-    lp = log(p)
-    jlo = 1; jhi = tb_ne
-    do while (jhi - jlo > 1)
-      jm = (jlo + jhi)/2
-      if ((1 - wr)*tb(1, i, jm) + wr*tb(1, i + 1, jm) > lp) then
-        jhi = jm
-      else
-        jlo = jm
-      end if
-    end do
-    c0 = (1 - wr)*tb(1, i, jlo) + wr*tb(1, i + 1, jlo)
-    c1 = (1 - wr)*tb(1, i, jlo + 1) + wr*tb(1, i + 1, jlo + 1)
-    e = 10.0_DOUBLE**(tb_le0 + tb_dle*((jlo - 1) + (lp - c0)/(c1 - c0)))
+    call eos_invert_p(rho, p, i, j, wr, we)
+    e = exp(LN10*(tb_le0 + tb_dle*((j - 1) + we)))
   end function eos_e_from_p
 
   ! derivees de T(rho, e) : dT/de a rho fixe, dT/drho a e fixe (interpolant bilineaire)

@@ -1007,9 +1007,15 @@ contains
     real(kind=DOUBLE) :: v_et
     real(kind=DOUBLE), dimension(3) :: Rp, Bp
     real(kind=DOUBLE), dimension(3, 3) :: mat
+    real(kind=DOUBLE), dimension(2, mesh%vert(id_vert)%n_sub_faces_neigh) :: a_lr
 
     Bp = wall_normal(mesh, id_vert)
     v_node = 0.0_DOUBLE
+    ! etats fixes pendant les iterations : vitesses du son calculees une fois (cher en gaz reel)
+    do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
+      a_lr(1, j) = sound_speed_w(sol_w_lr(:, 1, j))
+      a_lr(2, j) = sound_speed_w(sol_w_lr(:, 2, j))
+    end do
     iter = 0
     do while (iter < 4)
       iter = iter + 1
@@ -1027,12 +1033,12 @@ contains
         rhol = sol_w_lr(1, 1, j)
         vn_l = dot_product(sol_w_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm)
         pl = sol_w_lr(5, 1, j)
-        al = sound_speed_w(sol_w_lr(:, 1, j))
+        al = a_lr(1, j)
 
         rhor = sol_w_lr(1, 2, j)
         vn_r = dot_product(sol_w_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
         pr = sol_w_lr(5, 2, j)
-        ar = sound_speed_w(sol_w_lr(:, 2, j))
+        ar = a_lr(2, j)
 
         lambda_l = lambda(1, j)
         lambda_r = lambda(2, j)
