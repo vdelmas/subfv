@@ -13,6 +13,7 @@ program main
   use ns_euler_module
   use ns_vectorial_diffusion_module
   use ns_diffusion_module
+  use ns_euler_primitives_module, only: eos_load_table
 
   implicit none
 
@@ -37,6 +38,7 @@ program main
   call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
 
   call read_input_parameters("input_data.f")
+  if (eos_type == 1) call eos_load_table(eos_table)
   call init_flags()
   part_weight_nodal = activate_diffusion
 

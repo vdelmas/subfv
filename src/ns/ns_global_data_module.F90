@@ -21,6 +21,11 @@ module ns_global_data_module
   real(kind=DOUBLE) :: T0 = 273.15_DOUBLE
   real(kind=DOUBLE), parameter :: C0 = 110.4_DOUBLE
 
+  ! loi d'etat : 0 gaz parfait (gamma, Cv_p), 1 table d'air a l'equilibre (tools/eqair)
+  integer :: eos_type = 0
+  character(len=256) :: eos_table = 'eqair5.dat'
+  real(kind=DOUBLE), dimension(:), allocatable :: kap_arr
+
   real(kind=DOUBLE) :: cfl=1e5
   real(kind=DOUBLE) :: tmax=1.0, t, dt
 
@@ -436,7 +441,7 @@ contains
       write_cell_size, &
       delta_mach_imp, &
       mu_p, Cv_p, use_sutherland, &
-      mu0, T0, &
+      mu0, T0, eos_type, eos_table, &
       cfl, tmax, &
       thermal_couette
 

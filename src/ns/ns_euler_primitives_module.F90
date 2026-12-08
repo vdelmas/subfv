@@ -3,9 +3,15 @@ module ns_euler_primitives_module
   use mesh_module
   implicit none
 
+  ! table d'air a l'equilibre (eos_type = 1) : ln p, ln T, ln a, ln mu, ln k sur une grille
+  ! uniforme en (log10 rho, log10 e), interpolee bilineairement
+  integer :: tb_nr = 0, tb_ne = 0
+  real(kind=DOUBLE) :: tb_lr0, tb_dlr, tb_le0, tb_dle
+  real(kind=DOUBLE), dimension(:, :, :), allocatable :: tb
+
 contains
   pure function primit_to_conserv(w) result(u)
-    use ns_global_data_module, only: gamma
+    use ns_global_data_module, only: gamma, eos_type
     implicit none
 
     real(kind=DOUBLE), dimension(5), intent(in) :: w
@@ -13,12 +19,16 @@ contains
 
     u(1) = w(1)
     u(2:4) = w(2:4)*w(1)
+    if (eos_type == 1) then
+      u(5) = w(1)*eos_e_from_p(w(1), w(5)) + 0.5_DOUBLE*w(1)*(w(2)**2 + w(3)**2 + w(4)**2)
+      return
+    end if
     u(5) = w(5)/(gamma - 1) &
       + 0.5_DOUBLE*w(1)*(w(2)**2 + w(3)**2 + w(4)**2)
   end function primit_to_conserv
 
   pure function conserv_to_primit(u) result(w)
-    use ns_global_data_module, only: gamma
+    use ns_global_data_module, only: gamma, eos_type
     implicit none
 
     real(kind=DOUBLE), dimension(5), intent(in) :: u
@@ -26,17 +36,25 @@ contains
 
     w(1) = u(1)
     w(2:4) = u(2:4)/u(1)
+    if (eos_type == 1) then
+      w(5) = eos_p(w(1), u(5)/u(1) - 0.5_DOUBLE*(w(2)**2 + w(3)**2 + w(4)**2))
+      return
+    end if
     w(5) = (gamma - 1)*(u(5) &
       - 0.5_DOUBLE*w(1)*(w(2)**2 + w(3)**2 + w(4)**2))
   end function conserv_to_primit
 
   pure function sound_speed_w(w) result(a)
-    use ns_global_data_module, only: gamma
+    use ns_global_data_module, only: gamma, eos_type
     implicit none
 
     real(kind=DOUBLE), dimension(5), intent(in) :: w
     real(kind=DOUBLE) :: a
 
+    if (eos_type == 1) then
+      a = tb_interp(3, w(1), eos_e_from_p(w(1), w(5)))
+      return
+    end if
     a = sqrt(gamma*w(5)/w(1))
   end function sound_speed_w
 
@@ -50,7 +68,7 @@ contains
   end function sound_speed_u
 
   pure function temp_u(u) result(theta)
-    use ns_global_data_module, only: gamma, Cv_p
+    use ns_global_data_module, only: gamma, Cv_p, eos_type
     implicit none
 
     real(kind=DOUBLE), dimension(5), intent(in) :: u
@@ -59,6 +77,10 @@ contains
     real(kind=DOUBLE) :: tau
 
     tau = 1.0_DOUBLE/u(1)
+    if (eos_type == 1) then
+      theta = tb_interp(2, u(1), u(5)*tau - 0.5_DOUBLE*dot_product(u(2:4),u(2:4))*tau**2)
+      return
+    end if
     theta = (u(5)*tau - 0.5_DOUBLE*dot_product(u(2:4),u(2:4))*tau**2)/Cv_p
   end function temp_u
 
@@ -188,4 +210,120 @@ contains
       end if
     end do
   end function wall_normal
+  ! ---------------------------------------------------------------- loi d'etat tabulee
+  subroutine eos_load_table(fname)
+    implicit none
+    character(len=*), intent(in) :: fname
+    integer :: funit, i, j, ios
+    character(len=512) :: line
+    real(kind=DOUBLE) :: lr1, le1, v(5)
+
+    open (newunit=funit, file=trim(adjustl(fname)), status='old', action='read')
+    do
+      read (funit, '(a)') line
+      if (line(1:1) /= '#') exit
+    end do
+    read (line, *) tb_nr, tb_ne, tb_lr0, lr1, tb_le0, le1
+    tb_dlr = (lr1 - tb_lr0)/(tb_nr - 1)
+    tb_dle = (le1 - tb_le0)/(tb_ne - 1)
+    allocate (tb(5, tb_nr, tb_ne))
+    do i = 1, tb_nr
+      do j = 1, tb_ne
+        read (funit, *, iostat=ios) v
+        if (ios /= 0 .or. any(v <= 0.0_DOUBLE)) then
+          write (*, *) 'eos_load_table : ligne invalide ', i, j, ' dans ', trim(fname)
+          error stop
+        end if
+        tb(:, i, j) = log(v)
+      end do
+    end do
+    close (funit)
+  end subroutine eos_load_table
+
+  ! maille (i, j) et poids ; hors table, la derniere maille est extrapolee lineairement
+  pure subroutine tb_locate(rho, e, i, j, wr, we)
+    implicit none
+    real(kind=DOUBLE), intent(in) :: rho, e
+    integer, intent(out) :: i, j
+    real(kind=DOUBLE), intent(out) :: wr, we
+    real(kind=DOUBLE) :: xr, xe
+
+    xr = (log10(rho) - tb_lr0)/tb_dlr
+    xe = (log10(e) - tb_le0)/tb_dle
+    i = min(max(int(floor(xr)), 0), tb_nr - 2) + 1
+    j = min(max(int(floor(xe)), 0), tb_ne - 2) + 1
+    wr = xr - (i - 1)
+    we = xe - (j - 1)
+  end subroutine tb_locate
+
+  ! k = 1 p, 2 T, 3 a, 4 mu, 5 conductivite
+  pure function tb_interp(k, rho, e) result(f)
+    implicit none
+    integer, intent(in) :: k
+    real(kind=DOUBLE), intent(in) :: rho, e
+    real(kind=DOUBLE) :: f, wr, we
+    integer :: i, j
+
+    call tb_locate(rho, e, i, j, wr, we)
+    f = exp((1 - wr)*((1 - we)*tb(k, i, j) + we*tb(k, i, j + 1)) &
+      + wr*((1 - we)*tb(k, i + 1, j) + we*tb(k, i + 1, j + 1)))
+  end function tb_interp
+
+  ! p(rho, e) ; e <= 0 : prolongement gaz parfait (p < 0) pour les tests de positivite
+  pure function eos_p(rho, e) result(p)
+    use ns_global_data_module, only: gamma
+    implicit none
+    real(kind=DOUBLE), intent(in) :: rho, e
+    real(kind=DOUBLE) :: p
+
+    if (e <= 0.0_DOUBLE .or. rho <= 0.0_DOUBLE) then
+      p = (gamma - 1.0_DOUBLE)*rho*e
+    else
+      p = tb_interp(1, rho, e)
+    end if
+  end function eos_p
+
+  ! inverse exacte de l'interpolant : ln p est lineaire en log10 e dans chaque maille
+  pure function eos_e_from_p(rho, p) result(e)
+    use ns_global_data_module, only: gamma
+    implicit none
+    real(kind=DOUBLE), intent(in) :: rho, p
+    real(kind=DOUBLE) :: e, wr, we, lp, c0, c1
+    integer :: i, j, jlo, jhi, jm
+
+    if (p <= 0.0_DOUBLE .or. rho <= 0.0_DOUBLE) then
+      e = p/((gamma - 1.0_DOUBLE)*rho)
+      return
+    end if
+    call tb_locate(rho, 10.0_DOUBLE**tb_le0, i, j, wr, we)
+    lp = log(p)
+    jlo = 1; jhi = tb_ne
+    do while (jhi - jlo > 1)
+      jm = (jlo + jhi)/2
+      if ((1 - wr)*tb(1, i, jm) + wr*tb(1, i + 1, jm) > lp) then
+        jhi = jm
+      else
+        jlo = jm
+      end if
+    end do
+    c0 = (1 - wr)*tb(1, i, jlo) + wr*tb(1, i + 1, jlo)
+    c1 = (1 - wr)*tb(1, i, jlo + 1) + wr*tb(1, i + 1, jlo + 1)
+    e = 10.0_DOUBLE**(tb_le0 + tb_dle*((jlo - 1) + (lp - c0)/(c1 - c0)))
+  end function eos_e_from_p
+
+  ! derivees de T(rho, e) : dT/de a rho fixe, dT/drho a e fixe (interpolant bilineaire)
+  pure subroutine eos_temp_derivs(rho, e, T, T_e, T_rho)
+    implicit none
+    real(kind=DOUBLE), intent(in) :: rho, e
+    real(kind=DOUBLE), intent(out) :: T, T_e, T_rho
+    real(kind=DOUBLE) :: wr, we, dlr, dle
+    integer :: i, j
+
+    call tb_locate(rho, e, i, j, wr, we)
+    T = tb_interp(2, rho, e)
+    dle = (1 - wr)*(tb(2, i, j + 1) - tb(2, i, j)) + wr*(tb(2, i + 1, j + 1) - tb(2, i + 1, j))
+    dlr = (1 - we)*(tb(2, i + 1, j) - tb(2, i, j)) + we*(tb(2, i + 1, j + 1) - tb(2, i, j + 1))
+    T_e = T*dle/(tb_dle*log(10.0_DOUBLE)*e)
+    T_rho = T*dlr/(tb_dlr*log(10.0_DOUBLE)*rho)
+  end subroutine eos_temp_derivs
 end module ns_euler_primitives_module

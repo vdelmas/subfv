@@ -47,7 +47,7 @@ contains
       id_sub_elem_loc = mesh%sub_elem(id_sub_elem)%id_loc_around_node
       norml = mesh%sub_face(isfl)%norm
 
-      kap = kappa(mu_arr(id_elem))
+      kap = kappa(mu_arr(id_elem), id_elem)
 
       !Add terms in N, S, and S_tilde
       do p = 1, mesh%sub_elem(id_sub_elem)%n_sub_faces
@@ -75,7 +75,7 @@ contains
       if (id_sub_elem > 0) then
         id_sub_elem_loc = mesh%sub_elem(id_sub_elem)%id_loc_around_node
 
-        kap = kappa(mu_arr(id_elem))
+        kap = kappa(mu_arr(id_elem), id_elem)
 
         !Add terms in N, S, and S_tilde
         do p = 1, mesh%sub_elem(id_sub_elem)%n_sub_faces
@@ -110,7 +110,7 @@ contains
   end subroutine build_diff_nodal_system
 
   subroutine build_diff_mat_into_global_mat_diag(mesh, diag, rhs, sol, mu_arr)
-    use ns_global_data_module, only: bc_name, bc_type_T, bc_val_T, diff_dom, diff_dom_mom, Cv_p
+    use ns_global_data_module, only: bc_name, bc_type_T, bc_val_T, diff_dom, diff_dom_mom, Cv_p, eos_type
     use ns_euler_primitives_module, only: temp_u
     use linear_solver_module, only: schur_lu_blas, schur_sym_blas, matvec_blas
     implicit none
@@ -129,6 +129,7 @@ contains
     real(kind=DOUBLE), dimension(:, :), allocatable :: N, S, S_tilde_T, SNS
     real(kind=DOUBLE), dimension(:, :), allocatable :: mat_P
     real(kind=DOUBLE), dimension(:), allocatable :: selfc, offc
+    real(kind=DOUBLE), dimension(5) :: mat_P_cell
 
     allocate(selfc(mesh%n_elems), offc(mesh%n_elems)); selfc = 0.0_DOUBLE; offc = 0.0_DOUBLE
     do id_vert = 1, mesh%n_vert
@@ -178,8 +179,8 @@ contains
           selfc(iel) = selfc(iel) + blc_1(l) - SNS(l, l)
           !call add_block_to_bcsr_thread_safe(mat, iel, iel, mat_Q*mat_P*blc_1)
           diag(5, :, iel) = diag(5, :, iel) + (blc_1(l)-SNS(l,l))*mat_P(:, l)
+          ! M_cc U^n : nul en gaz parfait (dtheta/dU . U = 0), vaut rho dT/drho|e sinon
           rhs(5, iel) = rhs(5, iel) &
-            - SNS(l, l)*dot_product(mat_P(:, l),sol(:, iel)) &
             + (blc_1(l)-SNS(l,l))*dot_product(mat_P(:, l),sol(:, iel)) &
             - blc_1(l)*theta(l) + SB(l)
         end do
@@ -189,28 +190,51 @@ contains
     end do
     ! V/dt manquant pour que le coef propre domine les couplages explicites (dtheta/dE ~ 1/(rho Cv))
     if (.not. allocated(diff_dom)) allocate(diff_dom(mesh%n_elems))
-    diff_dom = max(0.0_DOUBLE, offc - selfc)/(sol(1, :)*Cv_p)
+    if (eos_type == 1) then
+      do iel = 1, mesh%n_elems
+        mat_P_cell = dtheta_dU(sol(:, iel))
+        diff_dom(iel) = max(0.0_DOUBLE, offc(iel) - selfc(iel))*mat_P_cell(5)
+      end do
+    else
+      diff_dom = max(0.0_DOUBLE, offc - selfc)/(sol(1, :)*Cv_p)
+    end if
     if (allocated(diff_dom_mom)) diff_dom = max(diff_dom, diff_dom_mom)
     deallocate(selfc, offc)
   end subroutine build_diff_mat_into_global_mat_diag
 
-  pure function kappa(mu)
-    use ns_global_data_module, only: Cv_p, Prandtl, gamma
+  pure function kappa(mu, id_elem)
+    use ns_global_data_module, only: Cv_p, Prandtl, gamma, eos_type, kap_arr
     implicit none
 
     real(kind=DOUBLE), intent(in) :: mu
+    integer(kind=ENTIER), intent(in) :: id_elem
     real(kind=DOUBLE) :: kappa
 
+    if (eos_type == 1) then
+      kappa = kap_arr(id_elem)
+      return
+    end if
     kappa = mu*Cv_p*gamma/Prandtl
   end function kappa
 
   pure function dtheta_dU(u) result(mat_P)
-    use ns_global_data_module, only: Cv_p
+    use ns_global_data_module, only: Cv_p, eos_type
+    use ns_euler_primitives_module, only: eos_temp_derivs
     implicit none
 
     real(kind=DOUBLE), dimension(5), intent(in) :: u
     real(kind=DOUBLE), dimension(5) :: mat_P
+    real(kind=DOUBLE) :: e, T, T_e, T_rho
 
+    if (eos_type == 1) then
+      ! T(rho, e), e = u5/u1 - |u2:4|^2/(2 u1^2)
+      e = u(5)/u(1) - 0.5_DOUBLE*dot_product(u(2:4), u(2:4))/u(1)**2
+      call eos_temp_derivs(u(1), e, T, T_e, T_rho)
+      mat_P(1)   = T_e*(norm2(u(2:4)/u(1))**2 - u(5)/u(1))/u(1) + T_rho
+      mat_P(2:4) = -T_e*u(2:4)/u(1)**2
+      mat_P(5)   = T_e/u(1)
+      return
+    end if
     mat_P(1)   = (norm2(u(2:4)/u(1))**2 - u(5)/u(1))/(u(1)*Cv_p)
     mat_P(2:4) = -u(2:4)/(u(1)**2*Cv_p)
     mat_P(5)   = 1.0_DOUBLE/(u(1)*Cv_p)

@@ -102,7 +102,7 @@ contains
     use mpi_module
     use ns_euler_primitives_module, only: conserv_to_primit, temp_u
     use ns_diffusion_module, only: build_diff_nodal_system, kappa
-    use ns_vectorial_diffusion_module, only: mu_sutherland
+    use ns_vectorial_diffusion_module, only: compute_mu
     use linear_solver_module, only: inv_lapack, tensor_product
     implicit none
 
@@ -125,7 +125,7 @@ contains
     real(kind=DOUBLE), dimension(:), allocatable :: B, Tf, Te, mu_arr
     real(kind=DOUBLE), dimension(3) :: qpc, qpc_old, nsk
     real(kind=DOUBLE), dimension(3, 3) :: mat
-    real(kind=DOUBLE) :: kap
+    real(kind=DOUBLE) :: kap, mu0c
 
     integer(kind=ENTIER), dimension(:), allocatable :: id_vert_no_ghost
     real(kind=DOUBLE) :: dmin, dmax
@@ -155,14 +155,10 @@ contains
       cp(i) = (w(5) - pinf)/(0.5_DOUBLE*rhoinf*vinf**2)
     end do
 
+    ! meme mu (et kappa de la table si eos_type=1) que le solveur
     allocate (mu_arr(mesh%n_elems))
-    if (use_sutherland) then
-      do i = 1, mesh%n_elems
-        mu_arr(i) = mu_sutherland(sol(:, i))
-      end do
-    else
-      mu_arr = mu_p
-    end if
+    call MPI_COMM_SIZE(MPI_COMM_WORLD, num_procs, mpi_ierr)
+    call compute_mu(mesh, sol, num_procs, mu_arr, mu0c)
 
     !Compute Q for the subfaces
     ! q = flux applied by the solver (build_diff_nodal_system): sub-face area/normal, side sign.
@@ -215,7 +211,7 @@ contains
           id_face_k = mesh%sub_face(id_sub_face_k)%mesh_face
           id_sub_face_k_loc = mesh%sub_face(id_sub_face_k)%id_loc_around_node
 
-          kap = kappa(mu_arr(id_elem))
+          kap = kappa(mu_arr(id_elem), id_elem)
 
           ! outward normal of the sub-elem, as in build_diff_nodal_system
           nsk = mesh%sub_face(id_sub_face_k)%norm
