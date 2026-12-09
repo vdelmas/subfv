@@ -68,7 +68,7 @@ program main
     ! compute_ellip call removed 2026-09-15 (dead code, see ns_euler_zb_module.F90); mat_h_p stays 0
   end do
 
-  call init_residual_file(me, fn_residual)
+  call init_residual_file(me, fn_residual, mesh)
 
   t = 0.0_DOUBLE
   iter = 0

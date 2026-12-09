@@ -3,6 +3,8 @@ module ns_io_module
   use precision_module
   use mesh_module
   implicit none
+  ! residual.dat cols 9-10: RMS over cells of the density flux balance, and its ratio to the first written value
+  real(kind=DOUBLE), save :: res_ncells = 1.0_DOUBLE, res_rho0 = -1.0_DOUBLE
 
 contains
   subroutine write_sol(mesh, sol, delta_sol, grad, vp, h_p, mat_h_p, me, iaff)
@@ -1332,19 +1334,31 @@ contains
     call mpi_barrier(mpi_comm_world, mpi_ierr)
   end subroutine write_cell_size_mmg
 
-  subroutine init_residual_file(me, fn_residual)
+  subroutine init_residual_file(me, fn_residual, mesh)
+    use mpi
     use ns_global_data_module, only: write_residual, init_restart, &
       restart_iter, restart_time, restart_cpu_time
     implicit none
     integer(kind=ENTIER), intent(in) :: me
     integer(kind=ENTIER), intent(out) :: fn_residual
-    integer(kind=ENTIER) :: fn_residual_error
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER) :: fn_residual_error, i, mpi_ierr
     character(len=255) :: dummy_read
+    real(kind=DOUBLE), dimension(10) :: first_line
     logical :: res_exists
+    res_ncells = 0.0_DOUBLE
+    do i = 1, mesh%n_elems
+      if (.not. mesh%elem(i)%is_ghost) res_ncells = res_ncells + 1.0_DOUBLE
+    end do
+    call MPI_ALLREDUCE(MPI_IN_PLACE, res_ncells, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
     if (.not. (write_residual .and. me == 0)) return
     inquire(file="residual.dat", exist=res_exists)
     open(newunit=fn_residual, file="residual.dat")
     if (init_restart .and. res_exists) then
+      ! keep the reference of the original run (absent from 8-column files)
+      read(fn_residual, *, iostat=fn_residual_error) first_line
+      if (fn_residual_error == 0) res_rho0 = first_line(9)
+      rewind(fn_residual)
       do
         read(fn_residual, *, iostat=fn_residual_error) &
           restart_iter, restart_time, dummy_read(1:3), restart_cpu_time
@@ -1381,8 +1395,10 @@ contains
     end if
     if (me == 0 .and. write_residual .and. mod(iter, n_iter_residual) == 0) then
       call system_clock(end_count)
+      if (res_rho0 < 0.0_DOUBLE) res_rho0 = max(res_vect(1)/sqrt(res_ncells), tiny(1.0_DOUBLE))
       write(fn_residual, *) iter + restart_iter, &
-        restart_cpu_time + real(end_count-start_count, DOUBLE)/real(count_rate, DOUBLE), res, res_vect
+        restart_cpu_time + real(end_count-start_count, DOUBLE)/real(count_rate, DOUBLE), res, res_vect, &
+        res_vect(1)/sqrt(res_ncells), res_vect(1)/sqrt(res_ncells)/res_rho0
     end if
     if (n_iter_write_sol > 0 .and. mod(iter+1, n_iter_write_sol) == 0) &
       call write_sol(mesh, sol, delta_sol, cell_grad, vp, h_p, mat_h_p, me, (iter+1)/n_iter_write_sol)
