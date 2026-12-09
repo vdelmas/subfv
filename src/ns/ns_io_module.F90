@@ -155,7 +155,7 @@ contains
       cp(i) = (w(5) - pinf)/(0.5_DOUBLE*rhoinf*vinf**2)
     end do
 
-    ! meme mu (et kappa de la table si eos_type=1) que le solveur
+    ! meme mu (et kappa de la table si eos_type /= 0) que le solveur
     allocate (mu_arr(mesh%n_elems))
     call MPI_COMM_SIZE(MPI_COMM_WORLD, num_procs, mpi_ierr)
     call compute_mu(mesh, sol, num_procs, mu_arr, mu0c)

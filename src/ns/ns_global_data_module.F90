@@ -21,7 +21,7 @@ module ns_global_data_module
   real(kind=DOUBLE) :: T0 = 273.15_DOUBLE
   real(kind=DOUBLE), parameter :: C0 = 110.4_DOUBLE
 
-  ! loi d'etat : 0 gaz parfait (gamma, Cv_p), 1 table d'air a l'equilibre (tools/eqair)
+  ! loi d'etat : 0 gaz parfait (gamma, Cv_p), tables d'air a l'equilibre (tools/eqair) : 1 eqair5, 2 Hansen
   integer :: eos_type = 0
   character(len=256) :: eos_table = 'eqair5.dat'
   real(kind=DOUBLE), dimension(:), allocatable :: kap_arr

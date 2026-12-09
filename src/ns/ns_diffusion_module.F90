@@ -190,7 +190,7 @@ contains
     end do
     ! V/dt manquant pour que le coef propre domine les couplages explicites (dtheta/dE ~ 1/(rho Cv))
     if (.not. allocated(diff_dom)) allocate(diff_dom(mesh%n_elems))
-    if (eos_type == 1) then
+    if (eos_type /= 0) then
       do iel = 1, mesh%n_elems
         mat_P_cell = dtheta_dU(sol(:, iel))
         diff_dom(iel) = max(0.0_DOUBLE, offc(iel) - selfc(iel))*mat_P_cell(5)
@@ -210,7 +210,7 @@ contains
     integer(kind=ENTIER), intent(in) :: id_elem
     real(kind=DOUBLE) :: kappa
 
-    if (eos_type == 1) then
+    if (eos_type /= 0) then
       kappa = kap_arr(id_elem)
       return
     end if
@@ -226,7 +226,7 @@ contains
     real(kind=DOUBLE), dimension(5) :: mat_P
     real(kind=DOUBLE) :: e, T, T_e, T_rho
 
-    if (eos_type == 1) then
+    if (eos_type /= 0) then
       ! T(rho, e), e = u5/u1 - |u2:4|^2/(2 u1^2)
       e = u(5)/u(1) - 0.5_DOUBLE*dot_product(u(2:4), u(2:4))/u(1)**2
       call eos_temp_derivs(u(1), e, T, T_e, T_rho)

@@ -3,11 +3,16 @@ module ns_euler_primitives_module
   use mesh_module
   implicit none
 
-  ! table d'air a l'equilibre (eos_type = 1) : ln p, ln T, ln a, ln mu, ln k sur une grille
+  ! table d'air a l'equilibre (eos_type = 1 eqair5, 2 Hansen) : ln p, ln T, ln a, ln mu, ln k sur une grille
   ! uniforme en (log10 rho, log10 e), interpolee bilineairement
   integer :: tb_nr = 0, tb_ne = 0
   real(kind=DOUBLE) :: tb_lr0, tb_dlr, tb_le0, tb_dle
   real(kind=DOUBLE), dimension(:, :, :), allocatable :: tb
+  ! eos_type = 2 : tableau VI de Hansen, ln(mu/mu0) et ln(k/k0) en (T, log10 p), evalue en (T, p) de la table
+  integer :: tr_nT = 0, tr_np = 0
+  real(kind=DOUBLE), dimension(:), allocatable :: tr_T, tr_lp
+  real(kind=DOUBLE), dimension(:, :, :), allocatable :: tr_l
+  real(kind=DOUBLE) :: tr_cmu, tr_ck, tr_S
   real(kind=DOUBLE), parameter :: LN10 = 2.302585092994045684_DOUBLE
 
 contains
@@ -20,7 +25,7 @@ contains
 
     u(1) = w(1)
     u(2:4) = w(2:4)*w(1)
-    if (eos_type == 1) then
+    if (eos_type /= 0) then
       u(5) = w(1)*eos_e_from_p(w(1), w(5)) + 0.5_DOUBLE*w(1)*(w(2)**2 + w(3)**2 + w(4)**2)
       return
     end if
@@ -37,7 +42,7 @@ contains
 
     w(1) = u(1)
     w(2:4) = u(2:4)/u(1)
-    if (eos_type == 1) then
+    if (eos_type /= 0) then
       w(5) = eos_p(w(1), u(5)/u(1) - 0.5_DOUBLE*(w(2)**2 + w(3)**2 + w(4)**2))
       return
     end if
@@ -53,7 +58,7 @@ contains
     real(kind=DOUBLE) :: a, wr, we
     integer :: i, j
 
-    if (eos_type == 1) then
+    if (eos_type /= 0) then
       if (w(1) <= 0.0_DOUBLE .or. w(5) <= 0.0_DOUBLE) then
         a = tb_interp(3, w(1), eos_e_from_p(w(1), w(5)))
         return
@@ -86,7 +91,7 @@ contains
     real(kind=DOUBLE) :: tau
 
     tau = 1.0_DOUBLE/u(1)
-    if (eos_type == 1) then
+    if (eos_type /= 0) then
       theta = tb_interp(2, u(1), u(5)*tau - 0.5_DOUBLE*dot_product(u(2:4),u(2:4))*tau**2)
       return
     end if
@@ -220,14 +225,29 @@ contains
     end do
   end function wall_normal
   ! ---------------------------------------------------------------- loi d'etat tabulee
-  subroutine eos_load_table(fname)
+  subroutine eos_load_table(fname, etype)
     implicit none
     character(len=*), intent(in) :: fname
+    integer, intent(in) :: etype
     integer :: funit, i, j, ios
     character(len=512) :: line
+    character(len=16) :: tag
     real(kind=DOUBLE) :: lr1, le1, v(5)
 
+    ! la 1re ligne d'en-tete porte le modele : refuser une table qui ne correspond pas a eos_type
+    select case (etype)
+    case (1); tag = 'eqair5'
+    case (2); tag = 'hansen'
+    case default
+      write (*, *) 'eos_load_table : eos_type inconnu ', etype
+      error stop
+    end select
     open (newunit=funit, file=trim(adjustl(fname)), status='old', action='read')
+    read (funit, '(a)') line
+    if (index(line, trim(tag)) == 0) then
+      write (*, *) 'eos_load_table : ', trim(fname), ' n''est pas une table ', trim(tag), ' (eos_type = ', etype, ')'
+      error stop
+    end if
     do
       read (funit, '(a)') line
       if (line(1:1) /= '#') exit
@@ -246,8 +266,59 @@ contains
         tb(:, i, j) = log(v)
       end do
     end do
+    if (etype == 2) then
+      read (funit, *) tr_nT, tr_np
+      allocate (tr_T(tr_nT), tr_lp(tr_np), tr_l(2, tr_nT, tr_np))
+      read (funit, *) tr_T
+      read (funit, *) tr_lp
+      do i = 1, tr_nT
+        do j = 1, tr_np
+          read (funit, *, iostat=ios) v(1:2)
+          if (ios /= 0 .or. any(v(1:2) <= 0.0_DOUBLE)) then
+            write (*, *) 'eos_load_table : tableau de transport invalide ', i, j, ' dans ', trim(fname)
+            error stop
+          end if
+          tr_l(:, i, j) = log(v(1:2))
+        end do
+      end do
+      read (funit, *) tr_cmu, tr_ck, tr_S
+    end if
     close (funit)
   end subroutine eos_load_table
+
+  ! mu et conductivite (figee + reactive) ; eos_type = 2 : tableau de Hansen en (T, p) interpoles
+  pure subroutine eos_transport(rho, e, mu, kap)
+    implicit none
+    real(kind=DOUBLE), intent(in) :: rho, e
+    real(kind=DOUBLE), intent(out) :: mu, kap
+    real(kind=DOUBLE) :: T, x, y, wx, wy, s, l(2)
+    integer :: i, j
+
+    if (tr_nT == 0) then
+      mu = tb_interp(4, rho, e)
+      kap = tb_interp(5, rho, e)
+      return
+    end if
+    T = tb_interp(2, rho, e)
+    ! hors du tableau : rapports geles au bord
+    x = min(max(T, tr_T(1)), tr_T(tr_nT))
+    y = min(max(log10(tb_interp(1, rho, e)), tr_lp(1)), tr_lp(tr_np))
+    i = 1
+    do while (i < tr_nT - 1 .and. tr_T(i + 1) < x)
+      i = i + 1
+    end do
+    j = 1
+    do while (j < tr_np - 1 .and. tr_lp(j + 1) < y)
+      j = j + 1
+    end do
+    wx = (x - tr_T(i))/(tr_T(i + 1) - tr_T(i))
+    wy = (y - tr_lp(j))/(tr_lp(j + 1) - tr_lp(j))
+    l = (1 - wx)*((1 - wy)*tr_l(:, i, j) + wy*tr_l(:, i, j + 1)) &
+      + wx*((1 - wy)*tr_l(:, i + 1, j) + wy*tr_l(:, i + 1, j + 1))
+    s = sqrt(T)/(1.0_DOUBLE + tr_S/T)
+    mu = tr_cmu*s*exp(l(1))
+    kap = tr_ck*s*exp(l(2))
+  end subroutine eos_transport
 
   ! maille (i, j) et poids ; hors table, la derniere maille est extrapolee lineairement
   pure subroutine tb_locate(rho, e, i, j, wr, we)

@@ -350,7 +350,7 @@ contains
   subroutine compute_mu(mesh, sol, num_procs, mu_arr, mu0corr)
     use mpi
     use ns_global_data_module, only: use_sutherland, mu_p, eos_type, kap_arr
-    use ns_euler_primitives_module, only: tb_interp
+    use ns_euler_primitives_module, only: eos_transport
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -362,15 +362,14 @@ contains
     integer(kind=ENTIER) :: id_elem, mpi_ierr
     real(kind=DOUBLE) :: e
 
-    if (eos_type == 1) then
+    if (eos_type /= 0) then
       ! mu et conductivite (figee + reactive) de la table d'equilibre
       if (.not. allocated(kap_arr)) allocate(kap_arr(mesh%n_elems))
       mu0corr = 1e12_DOUBLE
       do id_elem = 1, mesh%n_elems
         e = sol(5, id_elem)/sol(1, id_elem) &
           - 0.5_DOUBLE*dot_product(sol(2:4, id_elem), sol(2:4, id_elem))/sol(1, id_elem)**2
-        mu_arr(id_elem) = tb_interp(4, sol(1, id_elem), e)
-        kap_arr(id_elem) = tb_interp(5, sol(1, id_elem), e)
+        call eos_transport(sol(1, id_elem), e, mu_arr(id_elem), kap_arr(id_elem))
         mu0corr = min(mu0corr, mu_arr(id_elem))
       end do
       if (num_procs > 1) call MPI_ALLREDUCE(MPI_IN_PLACE, mu0corr, 1, &
