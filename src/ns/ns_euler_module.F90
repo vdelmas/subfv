@@ -1801,7 +1801,7 @@ contains
     use mpi_module
     use linear_solver_module, only: lu_solve_inplace_lapack, eye, eye5
     use sparse_csr_linear_module, only: mpi_norm2
-    use ns_global_data_module, only: local_time_step, tmax, ener_theta, diff_dom
+    use ns_global_data_module, only: local_time_step, tmax, diff_dom
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -1854,9 +1854,9 @@ contains
           res_vect(k) = res_vect(k) + rhs(k, i)**2
         end do
         diag(:, :, i) = diag(:, :, i) &
-          + a1*(mesh%elem(i)%volume/dt + sum_lambda(i)/ener_theta + ddx(i))*eye5
+          + a1*(mesh%elem(i)%volume/dt + sum_lambda(i) + ddx(i))*eye5
         rhs(:, i) = rhs(:, i) &
-          + a1*(mesh%elem(i)%volume/dt + sum_lambda(i)/ener_theta + ddx(i))*sol(:, i)
+          + a1*(mesh%elem(i)%volume/dt + sum_lambda(i) + ddx(i))*sol(:, i)
         new_sol = sol(:, i)
         call lu_solve_inplace_lapack(5, diag(:, :, i), new_sol, rhs(:, i))
         delta_sol(:, i) = new_sol - sol(:, i)
@@ -1869,7 +1869,7 @@ contains
             w0 = conserv_to_primit(sol(:, i))
             w1 = conserv_to_primit(sol(:, i) + a2*delta_sol(:, i))
             if (local_time_step) then
-              ac = 1.0_DOUBLE - sum_lambda(i)/(mesh%elem(i)%volume/dt + sum_lambda(i)/ener_theta)
+              ac = 1.0_DOUBLE - sum_lambda(i)/(mesh%elem(i)%volume/dt + sum_lambda(i))
             else
               ac = -1.0_DOUBLE
             end if
