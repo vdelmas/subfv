@@ -4,6 +4,7 @@ module ns_io_module
   use mesh_module
   implicit none
   ! residual.dat cols 9-10: RMS over cells of the density flux balance, and its ratio to the first written value
+  ! cols 11-12: area-weighted RMS change of wall Cp and q per iteration (see wall_residual)
   real(kind=DOUBLE), save :: res_ncells = 1.0_DOUBLE, res_rho0 = -1.0_DOUBLE
 
 contains
@@ -97,42 +98,35 @@ contains
     end do
   end subroutine write_sol_dat
 
-  subroutine write_coeffs_vtu(mesh, filename, sol)
-    use ns_global_data_module, only: compute_coeffs, coeffs_surf, &
-      pinf, rhoinf, vinf, T0, bc_val_T, use_sutherland, mu_p
+  ! Cp and wall heat flux q (as applied by the solver) on the faces of boundary tag coeffs_surf;
+  ! q (and q_old) are left at zero when with_q is false
+  subroutine compute_wall_coeffs(mesh, sol, with_q, n_bdy_faces, face_ids, cp, q, q_old)
+    use ns_global_data_module, only: coeffs_surf, pinf, rhoinf, vinf
     use mpi
-    use mpi_module
     use ns_euler_primitives_module, only: conserv_to_primit, temp_u
     use ns_diffusion_module, only: build_diff_nodal_system, kappa
     use ns_vectorial_diffusion_module, only: compute_mu
     use linear_solver_module, only: inv_lapack, tensor_product
     implicit none
-
     type(mesh_type), intent(in) :: mesh
-    character(len=*), intent(in) :: filename
-    real(kind=DOUBLE), dimension(5, mesh%n_elems) :: sol
+    real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
+    logical, intent(in) :: with_q
+    integer(kind=ENTIER), intent(out) :: n_bdy_faces
+    integer(kind=ENTIER), dimension(:), allocatable, intent(out) :: face_ids
+    real(kind=DOUBLE), dimension(:), allocatable, intent(out) :: cp, q, q_old
 
-    integer(kind=ENTIER) :: fn
     integer(kind=ENTIER) :: i, j, k
     integer(kind=ENTIER) :: id_elem, id_face, id_sub_face, id_vert
     integer(kind=ENTIER) :: id_sub_elem, id_sub_elem_loc, id_sub_face_k_loc
     integer(kind=ENTIER) :: id_elem_k, id_face_k, id_sub_face_k, id_sub_elem_k
-    integer(kind=ENTIER) :: n_bdy_faces
     real(kind=DOUBLE), dimension(5) :: w
-    integer(kind=ENTIER), dimension(:), allocatable :: face_ids
-    real(kind=DOUBLE), dimension(:), allocatable :: cp, q, q_old
-
     integer(kind=ENTIER) :: nsfn, nsen
     real(kind=DOUBLE), dimension(:, :), allocatable :: N, S, S_tilde
     real(kind=DOUBLE), dimension(:), allocatable :: B, Tf, Te, mu_arr
     real(kind=DOUBLE), dimension(3) :: qpc, qpc_old, nsk
     real(kind=DOUBLE), dimension(3, 3) :: mat
     real(kind=DOUBLE) :: kap, mu0c
-
-    integer(kind=ENTIER), dimension(:), allocatable :: id_vert_no_ghost
-    real(kind=DOUBLE) :: dmin, dmax
-    integer(kind=ENTIER) :: me, num_procs, mpi_ierr, sm
-    integer(kind=ENTIER) :: n_interior_elems, n_interior_vert
+    integer(kind=ENTIER) :: num_procs, mpi_ierr
 
     !Get the face ids from the boundary coeffs_surf
     n_bdy_faces = 0
@@ -157,6 +151,11 @@ contains
       cp(i) = (w(5) - pinf)/(0.5_DOUBLE*rhoinf*vinf**2)
     end do
 
+    allocate (q(n_bdy_faces), q_old(n_bdy_faces))
+    q = 0.0_DOUBLE
+    q_old = 0.0_DOUBLE
+    if (.not. with_q) return
+
     ! meme mu (et kappa de la table si eos_type /= 0) que le solveur
     allocate (mu_arr(mesh%n_elems))
     call MPI_COMM_SIZE(MPI_COMM_WORLD, num_procs, mpi_ierr)
@@ -165,9 +164,6 @@ contains
     !Compute Q for the subfaces
     ! q = flux applied by the solver (build_diff_nodal_system): sub-face area/normal, side sign.
     ! q_old = former export (unsigned face%norm + mat^-1), kept one campaign for traceability.
-    allocate (q(n_bdy_faces), q_old(n_bdy_faces))
-    q = 0.0_DOUBLE
-    q_old = 0.0_DOUBLE
     do i = 1, n_bdy_faces
       id_face = face_ids(i)
       id_elem = mesh%face(id_face)%left_neigh
@@ -233,6 +229,81 @@ contains
         deallocate (N, S, S_tilde, B, Te, Tf)
       end do
     end do
+  end subroutine compute_wall_coeffs
+
+  ! area-weighted RMS change of Cp and q on the coeffs_surf wall since the previous call, per iteration
+  ! (divided by n_iter); zero at the first call. Collective: every rank must call it.
+  subroutine wall_residual(mesh, sol, with_q, n_iter, rcp, rq)
+    use mpi
+    implicit none
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
+    logical, intent(in) :: with_q
+    integer(kind=ENTIER), intent(in) :: n_iter
+    real(kind=DOUBLE), intent(out) :: rcp, rq
+    real(kind=DOUBLE), dimension(:), allocatable, save :: cp_prev, q_prev
+    integer(kind=ENTIER) :: n_bdy_faces, i, mpi_ierr
+    integer(kind=ENTIER), dimension(:), allocatable :: face_ids
+    real(kind=DOUBLE), dimension(:), allocatable :: cp, q, q_old
+    real(kind=DOUBLE), dimension(4) :: acc
+    real(kind=DOUBLE) :: a
+
+    call compute_wall_coeffs(mesh, sol, with_q, n_bdy_faces, face_ids, cp, q, q_old)
+    rcp = 0.0_DOUBLE; rq = 0.0_DOUBLE
+    if (allocated(cp_prev)) then
+      acc = 0.0_DOUBLE
+      do i = 1, n_bdy_faces
+        if (mesh%elem(mesh%face(face_ids(i))%left_neigh)%is_ghost) cycle
+        a = mesh%face(face_ids(i))%area
+        acc = acc + a*[(cp(i) - cp_prev(i))**2, cp(i)**2, (q(i) - q_prev(i))**2, q(i)**2]
+      end do
+      call MPI_ALLREDUCE(MPI_IN_PLACE, acc, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+      if (acc(2) > 0.0_DOUBLE) rcp = sqrt(acc(1)/acc(2))/n_iter
+      if (acc(4) > 0.0_DOUBLE) rq = sqrt(acc(3)/acc(4))/n_iter
+    end if
+    if (allocated(cp_prev)) deallocate(cp_prev, q_prev)
+    allocate(cp_prev(n_bdy_faces), q_prev(n_bdy_faces))
+    cp_prev = cp; q_prev = q
+  end subroutine wall_residual
+
+  subroutine write_coeffs_vtu(mesh, filename, sol)
+    use ns_global_data_module, only: compute_coeffs, coeffs_surf, &
+      pinf, rhoinf, vinf, T0, bc_val_T, use_sutherland, mu_p
+    use mpi
+    use mpi_module
+    use ns_euler_primitives_module, only: conserv_to_primit, temp_u
+    use ns_diffusion_module, only: build_diff_nodal_system, kappa
+    use ns_vectorial_diffusion_module, only: compute_mu
+    use linear_solver_module, only: inv_lapack, tensor_product
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    character(len=*), intent(in) :: filename
+    real(kind=DOUBLE), dimension(5, mesh%n_elems) :: sol
+
+    integer(kind=ENTIER) :: fn
+    integer(kind=ENTIER) :: i, j, k
+    integer(kind=ENTIER) :: id_elem, id_face, id_sub_face, id_vert
+    integer(kind=ENTIER) :: id_sub_elem, id_sub_elem_loc, id_sub_face_k_loc
+    integer(kind=ENTIER) :: id_elem_k, id_face_k, id_sub_face_k, id_sub_elem_k
+    integer(kind=ENTIER) :: n_bdy_faces
+    real(kind=DOUBLE), dimension(5) :: w
+    integer(kind=ENTIER), dimension(:), allocatable :: face_ids
+    real(kind=DOUBLE), dimension(:), allocatable :: cp, q, q_old
+
+    integer(kind=ENTIER) :: nsfn, nsen
+    real(kind=DOUBLE), dimension(:, :), allocatable :: N, S, S_tilde
+    real(kind=DOUBLE), dimension(:), allocatable :: B, Tf, Te, mu_arr
+    real(kind=DOUBLE), dimension(3) :: qpc, qpc_old, nsk
+    real(kind=DOUBLE), dimension(3, 3) :: mat
+    real(kind=DOUBLE) :: kap, mu0c
+
+    integer(kind=ENTIER), dimension(:), allocatable :: id_vert_no_ghost
+    real(kind=DOUBLE) :: dmin, dmax
+    integer(kind=ENTIER) :: me, num_procs, mpi_ierr, sm
+    integer(kind=ENTIER) :: n_interior_elems, n_interior_vert
+
+    call compute_wall_coeffs(mesh, sol, .true., n_bdy_faces, face_ids, cp, q, q_old)
 
     !Write VTU Data
     call MPI_COMM_SIZE(MPI_COMM_WORLD, num_procs, mpi_ierr)
@@ -1373,7 +1444,7 @@ contains
       mesh, sol, delta_sol, cell_grad, nodal_grad, vp, h_p, mat_h_p)
     use ns_global_data_module, only: n_iter_print, local_time_step, t, &
       write_residual, n_iter_residual, restart_iter, &
-      restart_cpu_time, n_iter_write_sol
+      restart_cpu_time, n_iter_write_sol, compute_coeffs, activate_diffusion
     implicit none
     integer(kind=ENTIER), intent(in) :: iter, me, fn_residual, start_count, count_rate
     real(kind=DOUBLE), intent(in) :: res
@@ -1386,6 +1457,11 @@ contains
     real(kind=DOUBLE), dimension(mesh%n_vert), intent(inout) :: h_p
     real(kind=DOUBLE), dimension(3, 3, mesh%n_vert), intent(in) :: mat_h_p
     integer(kind=ENTIER) :: end_count
+    real(kind=DOUBLE) :: rcp, rq
+    ! cols 11-12: wall residual (Cp, q) per iteration, zero without compute_coeffs (q: zero in Euler)
+    rcp = 0.0_DOUBLE; rq = 0.0_DOUBLE
+    if (write_residual .and. compute_coeffs .and. mod(iter, n_iter_residual) == 0) &
+      call wall_residual(mesh, sol, activate_diffusion, n_iter_residual, rcp, rq)
     if (me == 0 .and. mod(iter, n_iter_print) == 0) then
       if (local_time_step) then
         print *, iter, res
@@ -1398,7 +1474,7 @@ contains
       if (res_rho0 < 0.0_DOUBLE) res_rho0 = max(res_vect(1)/sqrt(res_ncells), tiny(1.0_DOUBLE))
       write(fn_residual, *) iter + restart_iter, &
         restart_cpu_time + real(end_count-start_count, DOUBLE)/real(count_rate, DOUBLE), res, res_vect, &
-        res_vect(1)/sqrt(res_ncells), res_vect(1)/sqrt(res_ncells)/res_rho0
+        res_vect(1)/sqrt(res_ncells), res_vect(1)/sqrt(res_ncells)/res_rho0, rcp, rq
     end if
     if (n_iter_write_sol > 0 .and. mod(iter+1, n_iter_write_sol) == 0) &
       call write_sol(mesh, sol, delta_sol, cell_grad, vp, h_p, mat_h_p, me, (iter+1)/n_iter_write_sol)
