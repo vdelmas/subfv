@@ -14,6 +14,7 @@ program main
   use ns_vectorial_diffusion_module
   use ns_diffusion_module
   use ns_euler_primitives_module, only: eos_load_table
+  use ns_anderson_module, only: anderson_update
 
   implicit none
 
@@ -30,7 +31,9 @@ program main
   type(mpi_send_recv_type) :: mpi_send_recv
   real(kind=DOUBLE), dimension(:, :, :), allocatable :: mat_diag, cell_grad, &
     nodal_grad, mat_h_p
-  real(kind=DOUBLE), dimension(:, :), allocatable    :: sol, rhs, vp, soln, delta_sol
+  real(kind=DOUBLE), dimension(:, :), allocatable    :: sol, rhs, vp, soln, delta_sol, sol_prev
+  integer(kind=ENTIER) :: aa_used, aa_restarts = 0
+  logical :: aa_restarted
   real(kind=DOUBLE), dimension(:), allocatable       :: sum_lambda, h_p
 
   call MPI_INIT(mpi_ierr)
@@ -55,6 +58,7 @@ program main
   allocate(sol(5, mesh%n_elems))           ; sol       = 0.0_DOUBLE
   allocate(soln(5, mesh%n_elems))          ; soln      = 0.0_DOUBLE
   allocate(delta_sol(5, mesh%n_elems))     ; delta_sol = 0.0_DOUBLE
+  if (use_anderson .and. aa_depth > 0) allocate(sol_prev(5, mesh%n_elems))
   allocate(rhs(5, mesh%n_elems))           ; rhs       = 0.0_DOUBLE
   allocate(sum_lambda(mesh%n_elems))       ; sum_lambda = 0.0_DOUBLE
   allocate(mat_diag(5, 5, mesh%n_elems))   ; mat_diag  = 0.0_DOUBLE
@@ -83,6 +87,7 @@ program main
 
   do while (res > final_res .and. iter <= n_max_iter)
     call mpi_barrier(mpi_comm_world, mpi_ierr)
+    if (use_anderson .and. aa_depth > 0) sol_prev = sol
     call compute_rhs_ns(mesh, sol, mpi_send_recv, num_procs, &
       rhs, mat_diag, sum_lambda, cell_grad, nodal_grad, vp, h_p, mat_h_p)
     if (second_order .or. time_rk2) then
@@ -98,6 +103,13 @@ program main
     else
       call add_timedisc_and_solve(mesh, sol, rhs, mat_diag, sum_lambda, &
         delta_sol, res, res_vect, num_procs, me, 1.0_DOUBLE, 1.0_DOUBLE, cfl, t, dt)
+    end if
+    if (use_anderson .and. aa_depth > 0 .and. iter >= aa_start) then
+      call anderson_update(mesh, aa_depth, sol_prev, sol, num_procs, aa_used, aa_restarted)
+      if (aa_restarted) aa_restarts = aa_restarts + 1
+      if (me == 0 .and. (aa_restarted .or. mod(iter, n_iter_print) == 0)) &
+        print '(a,i8,a,i3,a,l2,a,i6)', ' ANDERSON iter', iter, ' m_used', aa_used, &
+          ' restarted', aa_restarted, ' n_restarts', aa_restarts
     end if
     if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
     call write_iter_info(iter, res, res_vect, me, fn_residual, start_count, count_rate, &
