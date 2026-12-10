@@ -153,7 +153,6 @@ add_library(ns STATIC
   src/ns/ns_euler_exact_sol_module.F90
   src/ns/ns_mesh_metric_module.F90
   src/ns/ns_euler_rs_module.F90
-  src/ns/ns_anderson_module.F90
   src/ns/ns_euler_module.F90
   src/ns/ns_diffusion_module.F90
   src/ns/ns_vectorial_diffusion_module.F90

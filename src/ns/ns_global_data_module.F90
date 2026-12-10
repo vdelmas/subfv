@@ -269,6 +269,9 @@ module ns_global_data_module
 
   !Space
   logical :: second_order = .FALSE.
+  ! two-stage midpoint (RK2) pseudo-time step without the second-order reconstruction ; damps the
+  ! oscillating modes of the point-implicit step (always on when second_order)
+  logical :: time_rk2 = .FALSE.
   integer(kind=ENTIER) :: method = 4
 
   !Scheme
@@ -278,10 +281,6 @@ module ns_global_data_module
   logical :: boundary_2d = .FALSE.
   logical :: activate_diffusion
   logical :: local_time_step = .TRUE.
-  ! Anderson acceleration of the pseudo-time iteration (ns_anderson_module):
-  ! use_anderson switches it on ; aa_depth = number of stored differences, applied from iteration aa_start on
-  logical :: use_anderson = .TRUE.
-  integer :: aa_depth = 5, aa_start = 0
   ! multi_point_ener*: raise lambda_s to the root lambda_req,s that makes the star internal
   ! energy non-negative (fixed point on the node, at most 5 passes, lambdas only increase)
   logical :: ener_lambda_pos = .FALSE.
@@ -406,7 +405,7 @@ contains
       n_bc, bc_name, bc_type, bc_val, &
       bc_type_V, bc_val_V, bc_type_T, bc_val_T, &
       n_iter_print, n_iter_write_sol, &
-      second_order, method, &
+      second_order, time_rk2, method, &
       scheme, exclude_bound_vert, &
       activate_diffusion, &
       zb_lag_mode, zb_adv_mode, zb_eps_mode, zb_eps_coef, &
@@ -415,7 +414,7 @@ contains
       local_time_step, ener_lambda_pos, ener_dump_sides, &
       mpp_eps_diag, zb_adv_woeps, zb_adv_jump, zb_corr_target, &
       zb_corr_form, zb_corr_dim, split_eps, &
-      use_anderson, aa_depth, aa_start, ener_internal, ener_pstar, &
+      ener_internal, ener_pstar, &
       bc_style, boundary_2d, &
       write_residual, n_iter_residual, &
       final_res, n_max_iter, &
