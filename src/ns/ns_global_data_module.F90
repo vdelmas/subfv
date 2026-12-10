@@ -278,6 +278,10 @@ module ns_global_data_module
   logical :: boundary_2d = .FALSE.
   logical :: activate_diffusion
   logical :: local_time_step = .TRUE.
+  ! Anderson acceleration of the pseudo-time iteration (ns_anderson_module):
+  ! use_anderson switches it on ; aa_depth = number of stored differences, applied from iteration aa_start on
+  logical :: use_anderson = .TRUE.
+  integer :: aa_depth = 5, aa_start = 0
   ! multi_point_ener*: raise lambda_s to the root lambda_req,s that makes the star internal
   ! energy non-negative (fixed point on the node, at most 5 passes, lambdas only increase)
   logical :: ener_lambda_pos = .FALSE.
@@ -411,7 +415,7 @@ contains
       local_time_step, ener_lambda_pos, ener_dump_sides, &
       mpp_eps_diag, zb_adv_woeps, zb_adv_jump, zb_corr_target, &
       zb_corr_form, zb_corr_dim, split_eps, &
-      ener_internal, ener_pstar, &
+      use_anderson, aa_depth, aa_start, ener_internal, ener_pstar, &
       bc_style, boundary_2d, &
       write_residual, n_iter_residual, &
       final_res, n_max_iter, &
