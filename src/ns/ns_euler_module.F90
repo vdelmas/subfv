@@ -618,6 +618,7 @@ contains
     real(kind=DOUBLE), dimension(5, 2, nsfn) :: lr_flux
     real(kind=DOUBLE), dimension(2, nsfn) :: lambda
     real(kind=DOUBLE), dimension(nsfn) :: v_bars, p_bars, warea
+    logical, dimension(nsfn) :: zfw
     real(kind=DOUBLE), dimension(5, 2, nsfn) :: lr_flux_3w
     real(kind=DOUBLE), dimension(5) :: sol_p_vilar
     ! multi_point_ener* nodal passes
@@ -655,13 +656,20 @@ contains
       re = mesh%face(id_face)%right_neigh
 
       warea(j) = mesh%sub_face(id_sub_face)%area
+      zfw(j) = boundary_2d .and. abs(mesh%sub_face(id_sub_face)%norm(3)) > 1.0_DOUBLE - 1e-8_DOUBLE
 
       call reconstruct_lr_w(mesh, sol, grad, id_vert, id_sub_face, le, re, &
         second_order, sol_w_lr(:, 1, j), sol_w_lr(:, 2, j))
 
     end do
 
-    warea = minval(warea)/warea
+    ! fake-2D mesh : the inert z sub-faces must not set the minimum area of the iso blend
+    if (any(.not. zfw)) then
+      warea = minval(warea, mask=.not. zfw)/warea
+      where (zfw) warea = 1.0_DOUBLE
+    else
+      warea = minval(warea)/warea
+    end if
 
     if (scheme_id == SCHEME_MULTI_POINT_SPLIT .or. scheme_id == SCHEME_MULTI_POINT_SPLIT_ISO) then
       call compute_split_around_vert(mesh, sol, grad, id_vert, nsfn, nsen, sol_w_lr, &
@@ -1681,7 +1689,10 @@ contains
 
       invlamb = (1.0_DOUBLE/lambda_l + 1.0_DOUBLE/lambda_r)
       pbar = (pl/lambda_l + pr/lambda_r - (vn(2, j) - vn(1, j)))/invlamb
-      if (re > 0) then
+      ! the z sub-faces of a fake-2D mesh must not enter p_p (dissipation would scale with h_z)
+      if (boundary_2d .and. abs(norm(3)) > 1.0_DOUBLE - 1e-8_DOUBLE) then
+        continue
+      else if (re > 0) then
         pp = pp + area*invlamb*pbar
         pp_den = pp_den + area*invlamb
       else
