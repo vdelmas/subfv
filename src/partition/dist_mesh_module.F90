@@ -670,6 +670,47 @@ contains
           end do
           pw = c_loc(wgt); wflag = 2
         end if
+        ! Variante Euler NON ACTIVEE (a activer en decommentant et en retirant le bloc ci-dessus, avec ubvec = 1.01) :
+        ! cout mesure sur Curta (16/12) 1 par maille + 2 par sommet ; change le decoupage, donc la reprise classique.
+        !! poids ~ cout nodal : diffusion, systemes en nsen^2 par sommet ; Euler, flux en nsen par sommet
+        !allocate (ncell_at(cf%n_nodes), wgt(max(nloc, 1))); ncell_at = 0
+        !do k = 1, eptr(nloc + 1)
+        !  ncell_at(eind(k) + 1) = ncell_at(eind(k) + 1) + 1
+        !end do
+        !call MPI_ALLREDUCE(MPI_IN_PLACE, ncell_at, int(cf%n_nodes), MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+        !if (part_weight_nodal) then
+        !  do c = 1, nloc
+        !    wgt(c) = 1 + sum(ncell_at(eind(eptr(c) + 1:eptr(c + 1)) + 1)**2)/64
+        !  end do
+        !else
+        !  ! Euler, cout mesure (Curta 16/12) : 1 par maille + 2 par sommet, partage entre ses m mailles
+        !  block
+        !    real(kind=8), dimension(:), allocatable :: cost
+        !    real(kind=8) :: ctot, kw, acc
+        !    allocate (cost(max(nloc, 1)))
+        !    do c = 1, nloc
+        !      cost(c) = 1.0d0 + 2.0d0*sum(1.0d0/real(ncell_at(eind(eptr(c) + 1:eptr(c + 1)) + 1), 8))
+        !    end do
+        !    ctot = sum(cost(1:nloc))
+        !    call MPI_ALLREDUCE(MPI_IN_PLACE, ctot, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+        !    kw = max(1.0d0, min(1000.0d0, aint(2.0d0**30/ctot)))
+        !    acc = 0.0d0  ! report de l arrondi d une maille a la suivante : sommes conservees
+        !    do c = 1, nloc
+        !      acc = acc + kw*cost(c)
+        !      wgt(c) = max(1, nint(acc))
+        !      acc = acc - wgt(c)
+        !    end do
+        !  end block
+        !end if
+        !! ParMETIS somme les poids en idx_t 32 bits : total ramene sous 2**30 (seules les proportions comptent)
+        !block
+        !  integer(kind=8) :: wtot, fac
+        !  wtot = sum(int(wgt(1:nloc), 8))
+        !  call MPI_ALLREDUCE(MPI_IN_PLACE, wtot, 1, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+        !  fac = (wtot + 2_8**30 - 1)/2_8**30
+        !  if (fac > 1) wgt(1:nloc) = int(max(1_8, int(wgt(1:nloc), 8)/fac))
+        !end block
+        !pw = c_loc(wgt); wflag = 2
         stat = parmetis_v3_partmeshkway(elmdist, eptr, eind, pw, wflag, 0, 1, 3, num_procs, &
           tpwgts, ubvec, options, edgecut, part, MPI_COMM_WORLD)
       end block
