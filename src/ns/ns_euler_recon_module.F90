@@ -523,8 +523,8 @@ contains
       end if
     end do
 
-    div = div / mesh%vert(i)%volume
-    rot = rot / mesh%vert(i)%volume
+    div = div / mesh%vert(id_vert)%volume
+    rot = rot / mesh%vert(id_vert)%volume
 
     if( mesh%vert(id_vert)%is_bound ) then
       div = 0.0_DOUBLE
