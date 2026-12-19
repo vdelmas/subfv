@@ -593,7 +593,7 @@ contains
       SCHEME_MULTI_POINT_ENER_V, SCHEME_MULTI_POINT_ENER_V_ISO, &
       SCHEME_MULTI_POINT_EPS, SCHEME_MULTI_POINT_EPS_ISO, &
       SCHEME_MULTI_POINT_EPS2, SCHEME_MULTI_POINT_EPS2M, SCHEME_MULTI_POINT_PS, SCHEME_MULTI_POINT_PSW, &
-      SCHEME_MULTI_POINT_PV, boundary_2d, SCHEME_MULTI_POINT_SPLIT, SCHEME_MULTI_POINT_SPLIT_ISO
+      SCHEME_MULTI_POINT_PV, boundary_2d, SCHEME_MULTI_POINT_SPLIT, SCHEME_MULTI_POINT_SPLIT_ISO, split_a108
     use linear_solver_module
     use mpi
     implicit none
@@ -671,6 +671,10 @@ contains
       warea = minval(warea)/warea
     end if
 
+    if (scheme_id == SCHEME_MULTI_POINT_SPLIT .and. split_a108) then
+      call compute_split_a108_around_vert(mesh, id_vert, nsfn, nsen, sol_w_lr, sum_lambda_vert, flux_sum_vert, vp)
+      return
+    end if
     if (scheme_id == SCHEME_MULTI_POINT_SPLIT .or. scheme_id == SCHEME_MULTI_POINT_SPLIT_ISO) then
       call compute_split_around_vert(mesh, sol, grad, id_vert, nsfn, nsen, sol_w_lr, &
         sum_lambda_vert, flux_sum_vert, vp, second_order, scheme_id == SCHEME_MULTI_POINT_SPLIT_ISO)
@@ -1585,6 +1589,224 @@ contains
     end do
   end subroutine compute_rhs_around_vert
 
+  ! multi_point_split (a108, impedances of a207). Acoustic part : Gallice half Riemann problems against the
+  ! nodal star pressure, explicit shock impedance of each wave + positivity bound. Advection of (rho, rho u, rho H) :
+  ! advection of U = (rho, rho u, rho E) from the star states plus a Lagrangian part (0, p* n, p* v*); the part
+  ! mu of the transport velocity is upwinded, the rest lp relaxes to a nodal state sol_p that collects the work.
+  subroutine compute_split_a108_around_vert(mesh, id_vert, nsfn, nsen, sol_w_lr, sum_lambda_vert, flux_sum_vert, vp)
+    use ns_global_data_module, only: boundary_2d, exclude_bound_vert, gamma
+    implicit none
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: id_vert, nsfn, nsen
+    real(kind=DOUBLE), dimension(5, 2, nsfn), intent(in) :: sol_w_lr
+    real(kind=DOUBLE), dimension(nsen), intent(inout) :: sum_lambda_vert
+    real(kind=DOUBLE), dimension(5, nsen), intent(inout) :: flux_sum_vert
+    real(kind=DOUBLE), dimension(3, mesh%n_vert), intent(inout) :: vp
+
+    integer(kind=ENTIER) :: j, s, it, id_sub_face, lse, rse, lse_loc, rse_loc
+    logical, dimension(nsfn) :: zface, inner, bnd
+    ! sol_c : side states, sol_u : conservative star states, g : their advection fluxes v* U*
+    real(kind=DOUBLE), dimension(5, 2, nsfn) :: sol_c, g, sol_u
+    real(kind=DOUBLE), dimension(2, nsfn) :: vn, vn0, lam, lam0
+    ! mu / lp : upwind centre and half-width of the pocket, wl / wr : its inner waves (Eulerian)
+    real(kind=DOUBLE), dimension(nsfn) :: area, dv, pn, mu, lp, wl, wr
+    real(kind=DOUBLE), dimension(3) :: norm
+    real(kind=DOUBLE), dimension(5) :: sp, sol_p, f_l, f_r, su
+    real(kind=DOUBLE), dimension(5, 2) :: lr_flux
+    real(kind=DOUBLE) :: dnum, sabs, sw, sv, sa, ch, pf, dpj, dp, dj, la, ln, p, sg, v, ts, ps_s, e, lambda, sl, sr
+
+    if (mesh%vert(id_vert)%is_bound .and. exclude_bound_vert) then
+      vp(:, id_vert) = 0.0_DOUBLE
+      do j = 1, nsfn
+        id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+        lse = mesh%sub_face(id_sub_face)%left_sub_elem_neigh
+        rse = mesh%sub_face(id_sub_face)%right_sub_elem_neigh
+        call two_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), mesh%sub_face(id_sub_face)%norm, lr_flux, sl, sr)
+        if (mesh%sub_elem(lse)%mesh_vert /= id_vert) cycle
+        lse_loc = mesh%sub_elem(lse)%id_loc_around_node
+        sum_lambda_vert(lse_loc) = sum_lambda_vert(lse_loc) + mesh%sub_face(id_sub_face)%area*max(0.0_DOUBLE, -sl)
+        flux_sum_vert(:, lse_loc) = flux_sum_vert(:, lse_loc) + mesh%sub_face(id_sub_face)%area*lr_flux(:, 1)
+        if (rse <= 0) cycle
+        if (mesh%sub_elem(rse)%mesh_vert /= id_vert) cycle
+        rse_loc = mesh%sub_elem(rse)%id_loc_around_node
+        sum_lambda_vert(rse_loc) = sum_lambda_vert(rse_loc) + mesh%sub_face(id_sub_face)%area*max(0.0_DOUBLE, sr)
+        flux_sum_vert(:, rse_loc) = flux_sum_vert(:, rse_loc) + mesh%sub_face(id_sub_face)%area*lr_flux(:, 2)
+      end do
+      return
+    end if
+
+    ! cell states, impedances, nodal velocity jump (boundary sub-faces keep their own jump, z sub-faces inert)
+    dnum = 0.0_DOUBLE
+    sabs = 0.0_DOUBLE
+    do j = 1, nsfn
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      norm = mesh%sub_face(id_sub_face)%norm
+      area(j) = mesh%sub_face(id_sub_face)%area
+      zface(j) = boundary_2d .and. abs(norm(3)) > 1e-3
+      ! boundary sub-faces go through the same construction with their ghost state
+      bnd(j) = mesh%sub_face(id_sub_face)%right_elem_neigh <= 0
+      inner(j) = .not. zface(j)
+      do s = 1, 2
+        vn(s, j) = dot_product(sol_w_lr(2:4, s, j), norm)
+        sol_c(:, s, j) = primit_to_conserv(sol_w_lr(:, s, j))
+      end do
+      dv(j) = vn(2, j) - vn(1, j)
+      lam0(1, j) = max(sound_speed_w(sol_w_lr(:, 1, j))*sol_w_lr(1, 1, j), &
+        sqrt(sol_w_lr(1, 1, j)*max(0.0_DOUBLE, sol_w_lr(5, 2, j) - sol_w_lr(5, 1, j))), -sol_w_lr(1, 1, j)*dv(j))
+      lam0(2, j) = max(sound_speed_w(sol_w_lr(:, 2, j))*sol_w_lr(1, 2, j), &
+        sqrt(sol_w_lr(1, 2, j)*max(0.0_DOUBLE, sol_w_lr(5, 1, j) - sol_w_lr(5, 2, j))), -sol_w_lr(1, 2, j)*dv(j))
+      ! boundary sub-faces keep their own jump : out of the redistribution
+      if (zface(j) .or. bnd(j)) cycle
+      dnum = dnum + area(j)*dv(j)
+      sabs = sabs + area(j)*abs(dv(j))
+    end do
+    ! impedances of each sub-face : shock impedance of the wave velocity jumps at lam0, then the fan
+    ! ordering S_l <= wl, wr <= S_r (positivity), local monotone iteration
+    lam = lam0
+    do j = 1, nsfn
+      if (.not. inner(j)) cycle
+      dj = share(j)*(1.0_DOUBLE/lam0(1, j) + 1.0_DOUBLE/lam0(2, j))
+      dp = sol_w_lr(5, 2, j) - sol_w_lr(5, 1, j)
+      do s = 1, 2
+        if (s == 1) v = (dp - dj*lam0(2, j))/(lam0(1, j) + lam0(2, j))
+        if (s == 2) v = -(dp + dj*lam0(1, j))/(lam0(1, j) + lam0(2, j))
+        v = 0.25_DOUBLE*(gamma + 1.0_DOUBLE)*max(0.0_DOUBLE, v)
+        lam(s, j) = max(lam0(s, j), sol_w_lr(1, s, j)*(v + sqrt(sound_speed_w(sol_w_lr(:, s, j))**2 + v*v)))
+      end do
+      do it = 1, 100
+        sl = vn(1, j) + (dj*lam(2, j) - dp)/(lam(1, j) + lam(2, j))
+        sr = vn(2, j) - (dj*lam(1, j) + dp)/(lam(1, j) + lam(2, j))
+        la = max(1e-8_DOUBLE, -sl, sr, abs(0.5_DOUBLE*(sl + sr)))
+        ! pocket centre c (ps_s) and half-width la - |c| at the current star velocities
+        v = 0.5_DOUBLE*(sl + sr)
+        ps_s = norm2(sol_w_lr(2:4, 2, j) - sol_w_lr(2:4, 1, j)) + 2.0_DOUBLE*abs(dp)/(lam(1, j) + lam(2, j))
+        ps_s = sign(max(0.0_DOUBLE, abs(v) - ps_s), v)
+        ch = 0.0_DOUBLE
+        do s = 1, 2
+          if (s == 1) ln = sol_w_lr(1, s, j)*(vn(s, j) - ps_s + la - abs(ps_s))
+          if (s == 2) ln = sol_w_lr(1, s, j)*(ps_s + la - abs(ps_s) - vn(s, j))
+          if (ln > lam(s, j)) then
+            ch = max(ch, ln/lam(s, j) - 1.0_DOUBLE)
+            lam(s, j) = ln
+          end if
+        end do
+        if (ch < 1e-12_DOUBLE) exit
+      end do
+    end do
+
+    ! star velocities and nodal star pressure of each sub-face
+    vn0 = vn
+    pn = 0.0_DOUBLE
+    do j = 1, nsfn
+      if (zface(j)) cycle
+      pf = (lam(2, j)*sol_w_lr(5, 1, j) + lam(1, j)*sol_w_lr(5, 2, j))/(lam(1, j) + lam(2, j))
+      dpj = share(j)
+      pn(j) = pf - dpj
+      vn(1, j) = vn(1, j) + dpj/lam(1, j)
+      vn(2, j) = vn(2, j) - dpj/lam(2, j)
+      if (inner(j)) then
+        dp = (sol_w_lr(5, 2, j) - sol_w_lr(5, 1, j))/(lam(1, j) + lam(2, j))
+        vn(:, j) = vn(:, j) - dp
+      end if
+    end do
+
+    ! star states (Lagrangian jump relations), advection fluxes g = v* U*, pocket waves wl = c - lp, wr = c + lp
+    sp = 0.0_DOUBLE
+    sw = 0.0_DOUBLE
+    su = 0.0_DOUBLE; sv = 0.0_DOUBLE; sa = 0.0_DOUBLE
+    do j = 1, nsfn
+      if (.not. inner(j)) cycle
+      norm = mesh%sub_face(mesh%vert(id_vert)%sub_face_neigh(j))%norm
+      do s = 1, 2
+        sg = real(3 - 2*s, DOUBLE)
+        v = vn(s, j) - vn0(s, j)
+        p = sol_w_lr(5, s, j)
+        ps_s = p - sg*lam(s, j)*v
+        ts = 1.0_DOUBLE/sol_w_lr(1, s, j) + sg*v/lam(s, j)
+        e = sol_c(5, s, j)/sol_w_lr(1, s, j) - sg*(ps_s*vn(s, j) - p*vn0(s, j))/lam(s, j)
+        ! conservative star state U* and its advection flux v* U*
+        sol_u(1, s, j) = 1.0_DOUBLE/ts
+        sol_u(2:4, s, j) = (sol_w_lr(2:4, s, j) + v*norm)/ts
+        sol_u(5, s, j) = e/ts
+        g(:, s, j) = sol_u(:, s, j)*vn(s, j)
+      end do
+      mu(j) = abs(0.5_DOUBLE*(vn(1, j) + vn(2, j)))
+      lp(j) = max(1e-8_DOUBLE, -vn(1, j), vn(2, j), mu(j))
+      ch = norm2(sol_w_lr(2:4, 2, j) - sol_w_lr(2:4, 1, j)) &
+        + 2.0_DOUBLE*abs(sol_w_lr(5, 2, j) - sol_w_lr(5, 1, j))/(lam(1, j) + lam(2, j))
+      mu(j) = max(0.0_DOUBLE, mu(j) - ch)
+      lp(j) = lp(j) - mu(j)
+      wl(j) = sign(mu(j), vn(1, j) + vn(2, j)) - lp(j)
+      wr(j) = sign(mu(j), vn(1, j) + vn(2, j)) + lp(j)
+      ! nodal state U_p : conservation over the pockets of the node, with the work p* (v*_l - v*_r)
+      sp = sp + area(j)*((vn(1, j) - wl(j))*sol_u(:, 1, j) + (wr(j) - vn(2, j))*sol_u(:, 2, j))
+      sw = sw + area(j)*(wr(j) - wl(j))
+      su = su + area(j)*(sol_u(:, 1, j) + sol_u(:, 2, j))
+      sa = sa + area(j)
+      sv = sv + area(j)*(abs(vn(1, j)) + abs(vn(2, j)) + abs(wl(j)) + abs(wr(j)))
+      sp(5) = sp(5) + area(j)*pn(j)*(vn(1, j) - vn(2, j))
+    end do
+    sol_p = 0.0_DOUBLE
+    if (sw > 0.0_DOUBLE) sol_p = sp/sw
+    ! pockets of zero total width (round-off) : mean star state
+    if (.not. sw > 1e-10_DOUBLE*sv) sol_p = su/max(2.0_DOUBLE*sa, 1e-300_DOUBLE)
+
+    do j = 1, nsfn
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      lse = mesh%sub_face(id_sub_face)%left_sub_elem_neigh
+      if (mesh%sub_elem(lse)%mesh_vert /= id_vert) cycle
+      lse_loc = mesh%sub_elem(lse)%id_loc_around_node
+      rse = mesh%sub_face(id_sub_face)%right_sub_elem_neigh
+      norm = mesh%sub_face(id_sub_face)%norm
+      if (inner(j)) then
+        ! four waves S_l <= wl <= wr <= S_r, positive / negative parts of all of them
+        sl = wl(j); sr = wr(j)
+        dp = vn0(1, j) - lam(1, j)/sol_w_lr(1, 1, j)
+        dj = vn0(2, j) + lam(2, j)/sol_w_lr(1, 2, j)
+        ! star fluxes F(U*_s) n = v*_s U*_s + (0, p* n, p* v*_s)
+        f_l = g(:, 1, j); f_l(2:4) = f_l(2:4) + pn(j)*norm; f_l(5) = f_l(5) + pn(j)*vn(1, j)
+        f_r = g(:, 2, j); f_r(2:4) = f_r(2:4) + pn(j)*norm; f_r(5) = f_r(5) + pn(j)*vn(2, j)
+        ! supersonic : physical flux of the side state when S_l >= 0 (S_r <= 0)
+        if (dp >= 0.0_DOUBLE) f_l = f_l - dp*(sol_u(:, 1, j) - sol_c(:, 1, j))
+        if (dj <= 0.0_DOUBLE) f_r = f_r - dj*(sol_u(:, 2, j) - sol_c(:, 2, j))
+        lr_flux(:, 1) = f_l + min(sl, 0.0_DOUBLE)*(sol_p - sol_u(:, 1, j)) + min(sr, 0.0_DOUBLE)*(sol_u(:, 2, j) - sol_p) &
+          + min(dj, 0.0_DOUBLE)*(sol_c(:, 2, j) - sol_u(:, 2, j))
+        lr_flux(:, 2) = f_r - max(sr, 0.0_DOUBLE)*(sol_u(:, 2, j) - sol_p) - max(sl, 0.0_DOUBLE)*(sol_p - sol_u(:, 1, j)) &
+          - max(dp, 0.0_DOUBLE)*(sol_u(:, 1, j) - sol_c(:, 1, j))
+        f_l = lr_flux(:, 1); f_r = lr_flux(:, 2)
+      else
+        f_l = 0.0_DOUBLE
+        f_r = 0.0_DOUBLE
+      end if
+      lambda = max(1e-8_DOUBLE, -vn(1, j), vn(2, j), abs(0.5_DOUBLE*(vn(1, j) + vn(2, j)))) &
+        + max(lam(1, j)/sol_w_lr(1, 1, j), lam(2, j)/sol_w_lr(1, 2, j))
+      ! time step from the four wave speeds of the fan
+      if (inner(j)) lambda = max(1e-8_DOUBLE, abs(vn0(1, j) - lam(1, j)/sol_w_lr(1, 1, j)), &
+        abs(vn0(2, j) + lam(2, j)/sol_w_lr(1, 2, j)), abs(wl(j)), abs(wr(j)))
+      sum_lambda_vert(lse_loc) = sum_lambda_vert(lse_loc) + area(j)*lambda
+      flux_sum_vert(:, lse_loc) = flux_sum_vert(:, lse_loc) + area(j)*f_l
+      if (rse <= 0) cycle
+      if (mesh%sub_elem(rse)%mesh_vert /= id_vert) cycle
+      rse_loc = mesh%sub_elem(rse)%id_loc_around_node
+      sum_lambda_vert(rse_loc) = sum_lambda_vert(rse_loc) + area(j)*lambda
+      flux_sum_vert(:, rse_loc) = flux_sum_vert(:, rse_loc) - area(j)*f_r
+    end do
+
+  contains
+
+    ! share of the nodal velocity jump carried by sub-face jj (weight |dv_n|), as a pressure
+    real(kind=DOUBLE) function share(jj)
+      integer(kind=ENTIER), intent(in) :: jj
+      share = 0.0_DOUBLE
+      if (bnd(jj)) then
+        share = dv(jj)/(1.0_DOUBLE/lam(1, jj) + 1.0_DOUBLE/lam(2, jj))
+      else if (sabs > 0.0_DOUBLE) then
+        share = dnum*abs(dv(jj))/sabs/(1.0_DOUBLE/lam(1, jj) + 1.0_DOUBLE/lam(2, jj))
+      end if
+    end function share
+
+  end subroutine compute_split_a108_around_vert
+
   ! multi_point_split(_iso) : advection AM (iso: AMISO, nodal flux blended with the 1D face flux) + Lagrange LVPPP
   ! (nodal velocity LVP, nodal pressure LPP), one pass on the stored sub-face states ; eps from the LVP / LPP jumps.
   subroutine compute_split_around_vert(mesh, sol, grad, id_vert, nsfn, nsen, sol_w_lr, &
@@ -1612,7 +1834,7 @@ contains
     real(kind=DOUBLE) :: rhol, rhor, pl, pr, lambda_l, lambda_r, invlamb, vbar, pbar, area, sl, sr
     real(kind=DOUBLE) :: pp, pp_den, div_v, div_den, a_p, corr, min_apf, lambda, sum_w, wpcf, rhom, am, vm
     real(kind=DOUBLE), dimension(nsfn) :: cf
-    real(kind=DOUBLE) :: smax, amax, jmax
+    real(kind=DOUBLE) :: smax, amax, jmax, qc
 
     rse_loc = 0
     ! boundary vertex excluded : two_wave on every sub-face, as multi_point
@@ -1674,8 +1896,9 @@ contains
       mat = mat + area*(lambda_l + lambda_r)*tensor_product(norm, norm)
       ! split_eps=4 : acoustic impedance rho a instead of lambda in the pressure-jump system
       if (split_eps == 4) mat0 = mat0 + area*(aa(1, j)*rhol + aa(2, j)*rhor)*tensor_product(norm, norm)
-      ! split_eps=6 : strongest compression over the interior in-plane sub-faces (J6)
-      if (split_eps == 6 .and. re > 0 .and. .not. (boundary_2d .and. abs(norm(3)) > 1.0_DOUBLE - 1e-8_DOUBLE)) &
+      ! split_eps=6/12 : strongest compression over the interior in-plane sub-faces (J6)
+      if ((split_eps == 6 .or. split_eps == 12) .and. re > 0 &
+        .and. .not. (boundary_2d .and. abs(norm(3)) > 1.0_DOUBLE - 1e-8_DOUBLE)) &
         jmax = max(jmax, vn(1, j) - vn(2, j))
       ! split_eps=5 : strongest acoustic wave pair reaching the node, |dp|/lambda_mean + |dv_n|
       if (split_eps == 5 .and. re > 0) then
@@ -1745,6 +1968,7 @@ contains
     end if
 
     if (split_eps == 5) corr = min(smax, amax)
+    if (split_eps == 12) corr = jmax
     if (split_eps /= 3) cf = corr
     ! pass 2 : nodal state of the advection (interior sub-faces)
     sol_p = 0.0_DOUBLE
@@ -1807,9 +2031,20 @@ contains
       flag(2:4) = pp*norm
       flag(5) = dot_product(pp*vp(:, id_vert), norm)
       if (boundary_2d .and. abs(norm(3)) > 1e-3) flag = 0.0_DOUBLE
+      ! split_eps=12 : shock part of the Gallice star state (lambda = rho*compression), a face flux
+      qc = 0.0_DOUBLE
+      if (split_eps == 12 .and. re > 0 .and. .not. (boundary_2d .and. abs(norm(3)) > 1e-3)) then
+        qc = max(0.0_DOUBLE, vn(1, j) - vn(2, j))
+        if (qc > 0.0_DOUBLE) then
+          rhol = sol_w_lr(1, 1, j)
+          rhor = sol_w_lr(1, 2, j)
+          flag(2:4) = flag(2:4) + rhol*rhor/(rhol + rhor)*qc*qc*norm
+          flag(5) = flag(5) + rhol*rhor/(rhol + rhor)*qc*qc*(rhol*vn(1, j) + rhor*vn(2, j))/(rhol + rhor)
+        end if
+      end if
 
-      ! time step : convective + acoustic speed + advection eps
-      lambda = max(1e-8_DOUBLE, -vn(1, j), vn(2, j)) + max(aa(1, j), aa(2, j)) + cf(j)
+      ! time step : convective + acoustic speed + advection eps + shock part
+      lambda = max(1e-8_DOUBLE, -vn(1, j), vn(2, j)) + max(aa(1, j), aa(2, j)) + cf(j) + qc
       sum_lambda_vert(lse_loc) = sum_lambda_vert(lse_loc) + area*lambda
       flux_sum_vert(:, lse_loc) = flux_sum_vert(:, lse_loc) + area*(f_l + flag)
       if (rse <= 0) cycle

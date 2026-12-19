@@ -315,8 +315,11 @@ module ns_global_data_module
   ! 3 per face max(sqrt(dp+/rho_l), sqrt(dp-/rho_r), -dv_n) : jump parts of the three_wave lambda/rho
   ! 4 as 2 with v_dp from the rho a (not lambda) weighted nodal system
   ! 5 min(max_f a, max_f (|dp|/lambda_mean + |dv_n|)) over interior sub-faces : strongest acoustic waves
-  ! 6 (default) min(a_p, 2|v_dv| + 2|v_dp|) + max_f (-dv_n)+ : S t1 + J6 rebuilt from the nodal systems, no h
-  integer :: split_eps = 6
+  ! 6 min(a_p, 2|v_dv| + 2|v_dp|) + max_f (-dv_n)+ : S t1 + J6 rebuilt from the nodal systems, no h
+  ! 12 (default) J6 only + Gallice shock pressure rho_l rho_r/(rho_l+rho_r) (dv_n)-^2 on interior faces
+  integer :: split_eps = 12
+  ! multi_point_split : a108 (compute_split_a108_around_vert) ; .false. gives the previous multi_point_split
+  logical :: split_a108 = .true.
   ! corr forms of AM/AMISO: 1 = dimensionally corrected (default), 0 = legacy (reproduces bc7e1e62)
   integer :: zb_corr_dim = 1
   ! multi_point_ener*: relax the specific INTERNAL energy eps = E - |u|^2/2 instead of the total
@@ -417,7 +420,7 @@ contains
       wip_diss, zb_pdiv, &
       local_time_step, ener_lambda_pos, ener_dump_sides, &
       mpp_eps_diag, zb_adv_woeps, zb_adv_jump, zb_corr_target, &
-      zb_corr_form, zb_corr_dim, split_eps, &
+      zb_corr_form, zb_corr_dim, split_eps, split_a108, &
       use_anderson, aa_depth, aa_start, ener_internal, ener_pstar, &
       bc_style, boundary_2d, &
       write_residual, n_iter_residual, &
