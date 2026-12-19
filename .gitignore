@@ -105,3 +105,6 @@ tex_*/
 
 # notes/ is a session logbook, not repository documentation.
 notes/
+
+# Python caches
+__pycache__/
