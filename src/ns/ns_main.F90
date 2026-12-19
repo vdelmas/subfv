@@ -127,8 +127,8 @@ program main
   teu_total = int(iter, ENTIER_D) * int(mesh%n_elems, ENTIER_D)
   if (num_procs > 1) then
     call MPI_ALLREDUCE(MPI_IN_PLACE, teu_total, 1, MPI_INTEGER8,         MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
-    call MPI_ALLREDUCE(MPI_IN_PLACE, end_count, 1, MPI_INT,              MPI_MAX, MPI_COMM_WORLD, mpi_ierr)
-    wall_time = real(end_count - start_count, DOUBLE) / real(count_rate, DOUBLE)
+    ! duree locale puis maximum : les horloges (system_clock) de deux noeuds ne sont pas synchronisees
+    call MPI_ALLREDUCE(MPI_IN_PLACE, wall_time, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD, mpi_ierr)
   end if
   if (me == 0) then
     print *, "  --------------------------------------------------------"
