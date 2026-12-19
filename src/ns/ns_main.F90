@@ -86,7 +86,6 @@ program main
   call system_clock(start_count)
 
   do while (res > final_res .and. iter <= n_max_iter)
-    call mpi_barrier(mpi_comm_world, mpi_ierr)
     if (use_anderson .and. aa_depth > 0) sol_prev = sol
     call compute_rhs_ns(mesh, sol, mpi_send_recv, num_procs, &
       rhs, mat_diag, sum_lambda, cell_grad, nodal_grad, vp, h_p, mat_h_p)
@@ -101,8 +100,9 @@ program main
         delta_sol, res, res_vect, num_procs, me, 1.0_DOUBLE, 1.0_DOUBLE, cfl, t, dt)
       sol = soln
     else
+      ! echange des fantomes recouvert par la mise a jour (fantomes a jour en sortie)
       call add_timedisc_and_solve(mesh, sol, rhs, mat_diag, sum_lambda, &
-        delta_sol, res, res_vect, num_procs, me, 1.0_DOUBLE, 1.0_DOUBLE, cfl, t, dt)
+        delta_sol, res, res_vect, num_procs, me, 1.0_DOUBLE, 1.0_DOUBLE, cfl, t, dt, mpi_send_recv)
     end if
     if (use_anderson .and. aa_depth > 0 .and. iter >= aa_start) then
       call anderson_update(mesh, aa_depth, sol_prev, sol, num_procs, aa_used, aa_restarted)
@@ -111,7 +111,9 @@ program main
         print '(a,i8,a,i3,a,l2,a,i6)', ' ANDERSON iter', iter, ' m_used', aa_used, &
           ' restarted', aa_restarted, ' n_restarts', aa_restarts
     end if
-    if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
+    if (num_procs > 1 .and. (second_order .or. time_rk2 .or. &
+      (use_anderson .and. aa_depth > 0 .and. iter >= aa_start))) &
+      call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
     call write_iter_info(iter, res, res_vect, me, fn_residual, start_count, count_rate, &
       mesh, sol, delta_sol, cell_grad, nodal_grad, vp, h_p, mat_h_p)
     iter = iter + 1

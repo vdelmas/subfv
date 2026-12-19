@@ -24,6 +24,9 @@ module ns_euler_module
   real(kind=DOUBLE), dimension(10), parameter :: ener_edges = (/ -100.0_DOUBLE, -10.0_DOUBLE, &
     -1.0_DOUBLE, 0.0_DOUBLE, 0.1_DOUBLE, 0.5_DOUBLE, 0.9_DOUBLE, 1.1_DOUBLE, 2.0_DOUBLE, 10.0_DOUBLE /)
 
+  ! noeuds dont toutes les mailles voisines sont fantomes (rien a calculer) ; mailles envoyees aux voisins MPI
+  logical, allocatable, save :: vert_ghost_only(:), elem_send(:)
+
 contains
   subroutine init_sol(mesh, sol, me, num_procs, mpi_send_recv)
     use mpi
@@ -529,7 +532,18 @@ contains
             'eps*_r form_r eps_r work_l acou_l work_r acou_r'
         end block
       end if
+      if (allocated(vert_ghost_only)) then
+        if (size(vert_ghost_only) /= mesh%n_vert) deallocate(vert_ghost_only)
+      end if
+      if (.not. allocated(vert_ghost_only)) then
+        allocate(vert_ghost_only(mesh%n_vert))
+        do id_vert = 1, mesh%n_vert
+          vert_ghost_only(id_vert) = all([(mesh%elem(mesh%sub_elem(mesh%vert(id_vert)%sub_elem_neigh(j))%mesh_elem)%is_ghost, &
+            j = 1, mesh%vert(id_vert)%n_sub_elems_neigh)])
+        end do
+      end if
       do id_vert = 1, mesh%n_vert
+        if (vert_ghost_only(id_vert)) cycle  ! ne touche aucune maille propre
         nsfn = mesh%vert(id_vert)%n_sub_faces_neigh
         nsen = mesh%vert(id_vert)%n_sub_elems_neigh
         sum_lambda_vert(1:nsen) = 0.0_DOUBLE
@@ -1796,7 +1810,7 @@ contains
   end subroutine compute_split_around_vert
 
   subroutine add_timedisc_and_solve(mesh, sol, rhs, diag, sum_lambda, &
-      delta_sol, res, res_vect, num_procs, me, a1, a2, cfl, t, dt)
+      delta_sol, res, res_vect, num_procs, me, a1, a2, cfl, t, dt, mpi_send_recv)
     use mpi
     use mpi_module
     use linear_solver_module, only: lu_solve_inplace_lapack, eye, eye5
@@ -1815,8 +1829,11 @@ contains
     real(kind=DOUBLE), intent(in) :: a1, a2 !For BDF2
     real(kind=DOUBLE), intent(in) :: cfl, t
     real(kind=DOUBLE), intent(inout) :: dt
+    ! present : increments des mailles envoyees echanges pendant la mise a jour du reste, fantomes mis a jour ici
+    type(mpi_send_recv_type), intent(inout), optional :: mpi_send_recv
 
-    integer(kind=ENTIER) :: i, mpi_ierr, k
+    integer(kind=ENTIER) :: i, mpi_ierr, k, ipass, n
+    logical :: overlap
     real(kind=DOUBLE) :: omega, omega_i
     real(kind=DOUBLE), dimension(:), allocatable :: ddx
     integer, save :: n_culprit = 0
@@ -1848,7 +1865,26 @@ contains
     allocate(ddx(mesh%n_elems)); ddx = 0.0_DOUBLE
     ! pseudo-temps seulement : en pas global le terme fausserait l integration en temps
     if (allocated(diff_dom) .and. local_time_step) ddx = diff_dom
+    overlap = present(mpi_send_recv) .and. num_procs > 1
+    if (overlap) then
+      if (allocated(elem_send)) then
+        if (size(elem_send) /= mesh%n_elems) deallocate(elem_send)
+      end if
+      if (.not. allocated(elem_send)) then
+        allocate(elem_send(mesh%n_elems)); elem_send = .false.
+        do n = 1, mpi_send_recv%n_mpi_send_neigh
+          elem_send(mpi_send_recv%mpi_send_neigh(n)%elem_id) = .true.
+        end do
+      end if
+    end if
+    ! passe 1 : mailles envoyees (puis envoi de leurs increments) ; passe 2 : les autres
+    do ipass = 1, 2
     do i = 1, mesh%n_elems
+      if (overlap) then
+        if (elem_send(i) .neqv. (ipass == 1)) cycle
+      else if (ipass == 2) then
+        cycle
+      end if
       if( .not. mesh%elem(i)%is_ghost ) then
         do k=1, 5
           res_vect(k) = res_vect(k) + rhs(k, i)**2
@@ -1885,6 +1921,8 @@ contains
         res = res + norm2(delta_sol(:, i))
       end if
     end do
+    if (overlap .and. ipass == 1) call mpi_memory_exchange_post(mpi_send_recv, mesh%n_elems, 5, delta_sol)
+    end do
 
     if (num_procs > 1) then
       call MPI_ALLREDUCE(MPI_IN_PLACE, res, 1, MPI_DOUBLE, &
@@ -1914,6 +1952,12 @@ contains
       dt = omega*dt
     end if
 
+    if (overlap) then  ! fantomes : increment du proprietaire, meme operation que lui donc memes bits
+      do i = 1, mesh%n_elems
+        if (mesh%elem(i)%is_ghost) delta_sol(:, i) = 0.0_DOUBLE
+      end do
+      call mpi_memory_exchange_wait(mpi_send_recv, mesh%n_elems, 5, delta_sol)
+    end if
     sol = sol + a2*omega*delta_sol
   end subroutine add_timedisc_and_solve
 
