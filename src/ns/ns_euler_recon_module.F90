@@ -572,16 +572,19 @@ contains
     integer :: mpi_ierr
     real(kind=DOUBLE) :: omega, dt
 
-    dt = 1e10
-    do i = 1, mesh%n_elems
-      if( .not. mesh%elem(i)%is_ghost ) then
-        dt = min(dt, mesh%elem(i)%volume/sum_lambda(i))
-      end if
-    end do
-    dt = cfl * dt
-
-    call MPI_ALLREDUCE(MPI_IN_PLACE, dt, 1, MPI_DOUBLE, &
-      MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
+    if (cfl > 1e4_DOUBLE) then  ! pas quasi infini : volume/dt negligeable, reduction globale evitee
+      dt = 1e30_DOUBLE
+    else
+      dt = 1e10
+      do i = 1, mesh%n_elems
+        if( .not. mesh%elem(i)%is_ghost ) then
+          dt = min(dt, mesh%elem(i)%volume/sum_lambda(i))
+        end if
+      end do
+      dt = cfl * dt
+      call MPI_ALLREDUCE(MPI_IN_PLACE, dt, 1, MPI_DOUBLE, &
+        MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
+    end if
 
     do i=1, mesh%n_elems
       if( .not. mesh%elem(i)%is_ghost ) then

@@ -2085,16 +2085,19 @@ contains
     integer, save :: n_culprit = 0
     real(kind=DOUBLE), dimension(5) :: new_sol
 
-    dt = 1e10
-    do i = 1, mesh%n_elems
-      if( .not. mesh%elem(i)%is_ghost ) then
-        dt = min(dt, mesh%elem(i)%volume/sum_lambda(i))
-      end if
-    end do
-    dt = cfl * dt
-
-    call MPI_ALLREDUCE(MPI_IN_PLACE, dt, 1, MPI_DOUBLE, &
-      MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
+    if (cfl > 1e4_DOUBLE) then  ! pas quasi infini : volume/dt negligeable, reduction globale evitee
+      dt = 1e30_DOUBLE
+    else
+      dt = 1e10
+      do i = 1, mesh%n_elems
+        if( .not. mesh%elem(i)%is_ghost ) then
+          dt = min(dt, mesh%elem(i)%volume/sum_lambda(i))
+        end if
+      end do
+      dt = cfl * dt
+      call MPI_ALLREDUCE(MPI_IN_PLACE, dt, 1, MPI_DOUBLE, &
+        MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
+    end if
 
     if( .not. local_time_step ) then
       dt = min(tmax - t + 1e-12_DOUBLE, dt)
