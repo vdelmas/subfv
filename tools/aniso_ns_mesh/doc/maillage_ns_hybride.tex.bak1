@@ -1,0 +1,235 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}\usepackage[T1]{fontenc}\usepackage[french]{babel}
+\usepackage{lmodern}\usepackage{amsmath}\usepackage{graphicx}\usepackage{subcaption}\usepackage{booktabs}
+\usepackage[margin=2.2cm]{geometry}\usepackage{listings}\usepackage{xcolor}\usepackage{hyperref}
+\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,columns=fullflexible,frame=single,backgroundcolor=\color{gray!8}}
+\newcommand{\code}[1]{\texttt{#1}}
+\title{Maillage hybride Navier--Stokes anisotrope de l'ARD\\\large prismes de couche limite + tétraèdres adaptés au choc}
+\date{11 décembre 2026}
+\begin{document}
+\maketitle
+
+\section*{Objet}
+Ce document décrit, étape par étape, la construction du maillage utilisé pour le calcul Navier--Stokes en gaz réel de l'ARD
+(Mach 24) : une couche de prismes collée à la paroi (première maille de 2\,µm) et, au-dessus, des tétraèdres qui gardent
+l'anisotropie de la boucle d'adaptation Euler (bande étirée le long du choc). Tous les scripts sont dans
+\code{subfv/tools/aniso\_ns\_mesh/} ; le \code{README.md} du dossier donne les commandes exactes.
+
+\begin{center}\small
+\resizebox{\textwidth}{!}{\begin{tabular}{lll}
+\toprule
+étape & outils & produit \\
+\midrule
+1. Boucle d'adaptation Euler & \code{subfvns}, \code{export\_mach.py}, \code{make\_metric\_log.py}, \code{mmg3d} & it5 + métrique \\
+2. Peau anisotrope & gmsh, \code{extract\_skin.py}, \code{aniso\_metric.py}, \code{mmgs}, \code{project\_skin.py} & \code{skinG\_proj.mesh} \\
+3. Couche de prismes & \code{bl\_extrude.py} & \code{bl2e6.npz} \\
+4. Évidement d'it5 et remplissage & \code{carve.py} (gmsh) & \code{pass0.mesh} \\
+5. Remaillage anisotrope & \code{passes.sh}, \code{metric\_interp\_lin.py}, \code{mmg3d} & \code{pass3.mesh} \\
+6. Contrôle & \code{stretch.py}, \code{mesh2vtu.py}, \code{sl.py} & étirement au choc \\
+7. Assemblage, partition & \code{merge\_layer.py}, gmsh, \code{subfv-gmsh} & \code{ard\_tet\_\{1..12\}.msh} \\
+\bottomrule
+\end{tabular}}
+\end{center}
+Résultat : 4\,501\,422 mailles (2\,491\,016 prismes, 2\,010\,406 tétraèdres), étirement médian des tétraèdres au choc
+13,9, comme le maillage Euler it5 (13,3).
+
+%======================================================================
+\section{Boucle d'adaptation anisotrope Euler (gaz réel à l'équilibre)}
+Script \code{loop\_eq2.sh}. À chaque itération : calcul Euler \code{multi\_point\_iso} sur 12 rangs, puis
+\begin{lstlisting}
+python3 export_mach.py output_-1.pvtu sol.npz          # solution -> npz (+ Mach de la loi d'etat)
+P_NORM=.. VARS=.. H_CHOC=.. H_WALL=.. python3 make_metric_log.py sol.npz in NCOMP   # -> in.mesh, in.sol
+mmg3d_O3 in.mesh -sol in.sol -out out.mesh            # in.mmg3d : tailles locales sphere (ref 1) et paroi (ref 2)
+python3 mesh_to_msh.py out.mesh ard_tet.msh            # groupes physiques subfvns, msh 4.1
+\end{lstlisting}
+La métrique est construite sur la température (it1--it2) puis sur $\log\rho$ et $\log p$ (it3--it5), avec un nombre de
+sommets visé croissant :
+\begin{center}\small
+\begin{tabular}{lrlrrr}
+\toprule
+itération & tétraèdres & variables & sommets visés & $h$ au choc & $h$ paroi \\
+\midrule
+it0 (initial) & 55\,360 & -- & -- & -- & -- \\
+it1 & 111\,481 & $T$ & 5\,000 & 0,02 & 0,1 \\
+it2 & 262\,100 & $T$ & 10\,000 & 0,015 & 0,05 \\
+it3 & 828\,540 & $\log\rho$, $\log p$ & 40\,000 & 0,007 & 0,035 \\
+it4 & 1\,721\,890 & $\log\rho$, $\log p$ & 80\,000 & 0,005 & 0,035 \\
+it5 & 2\,209\,194 & $\log\rho$, $\log p$ & 80\,000 & 0,005 & 0,035 \\
+\bottomrule
+\end{tabular}
+\end{center}
+La chaîne NS utilise \code{adapt\_eq2/it5/out.mesh} (les tétraèdres) et \code{adapt\_eq2/it5/in.mesh} + \code{in.sol}
+(la métrique qui a produit it5).
+
+\begin{figure}[!htbp]\centering
+\begin{subfigure}{0.32\textwidth}\includegraphics[width=\textwidth]{fig/ad_eq_mesh_it0.jpg}\caption{it0}\end{subfigure}\hfill
+\begin{subfigure}{0.32\textwidth}\includegraphics[width=\textwidth]{fig/ad_eq_mesh_it2.jpg}\caption{it2}\end{subfigure}\hfill
+\begin{subfigure}{0.32\textwidth}\includegraphics[width=\textwidth]{fig/ad_eq_mesh_it5.jpg}\caption{it5}\end{subfigure}\\[4pt]
+\begin{subfigure}{0.45\textwidth}\includegraphics[width=\textwidth]{fig/ad_eq_T_it5.jpg}\caption{température sur it5}\end{subfigure}\\
+\includegraphics[width=0.5\textwidth]{fig/cbar_T.pdf}
+\caption{Boucle d'adaptation Euler en gaz réel, coupe $y=0$ : maillages successifs et solution sur it5.}
+\end{figure}
+
+%======================================================================
+\section{Peau anisotrope}
+\begin{lstlisting}
+gmsh -2 ard_sphere_tet.geo -clcurv 60 -save_all -format mesh -o cad2d_all.mesh
+python3 extract_skin.py cad2d_all.mesh skin_cad2.mesh
+python3 aniso_metric.py skin_cad2.mesh skinG_in.sol 6e-4 1.2 0.02 0.08 15 1.0
+python3 curv_cap.py skin_cad2.mesh skinG_in.sol skinG.sol 2e-4
+mmgs_O3 -in skinG_src.mesh -sol skinG.sol -out skinG.mesh -ar 15 -hgrad -1 -hausd 0.001 -hmin 5e-5
+python3 project_skin.py skinG.mesh skinG_proj.mesh
+\end{lstlisting}
+\begin{itemize}
+\item Partir d'un maillage CAO fin : \code{mmgs} suit les facettes qu'on lui donne et ignore \code{-hausd} quand on lui
+fournit une métrique. Une peau grossière laissait des facettes à 7\,mm de la CAO à l'épaule.
+\item \code{extract\_skin.py} garde les arêtes de couture et les coins en entités requises, pour que \code{mmgs} les conserve.
+\item La métrique de peau (\code{aniso\_metric.py}) raffine en travers des arêtes vives ; \code{curv\_cap.py} plafonne la taille
+par la courbure.
+\item \code{project\_skin.py} reprojette chaque nœud sur le profil axisymétrique exact et colle les nœuds d'arête aux coins.
+\end{itemize}
+
+\begin{figure}[!htbp]\centering
+\begin{subfigure}{0.45\textwidth}\includegraphics[width=\textwidth]{fig/cad_taille_avant.jpg}\caption{maillage CAO, avant}\end{subfigure}\hfill
+\begin{subfigure}{0.45\textwidth}\includegraphics[width=\textwidth]{fig/cad_taille_arriere.jpg}\caption{maillage CAO, arrière}\end{subfigure}\\
+\begin{subfigure}{0.45\textwidth}\includegraphics[width=\textwidth]{fig/skin_taille_avant.jpg}\caption{peau anisotrope, avant}\end{subfigure}\hfill
+\begin{subfigure}{0.45\textwidth}\includegraphics[width=\textwidth]{fig/skin_taille_arriere.jpg}\caption{peau anisotrope, arrière}\end{subfigure}
+\caption{Peau colorée par la plus grande arête de chaque triangle (échelle log, 1\,mm à 5\,cm). Le maillage CAO est
+quasi uniforme (78\,636 triangles) ; la peau anisotrope (56\,614 triangles) est grossière sur les grandes faces et raffinée
+le long de l'épaule, des marches arrière et de la couture.}
+\end{figure}
+
+%======================================================================
+\section{Couche de prismes}
+\begin{lstlisting}
+python3 bl_extrude.py skinG_proj.mesh 2e-6 1.198963998784 44 0.06 bl2e6.npz
+\end{lstlisting}
+Première maille de $2\cdot10^{-6}$\,m, raison 1,199, 44 couches, épaisseur 2,95\,cm (dernière couche 4,9\,mm).
+L'extrusion suit la normale \emph{exacte} du profil axisymétrique ; aux arêtes vives P6--P9, la normale est mélangée
+linéairement vers la bissectrice sur 6\,cm. Aucun prisme invalide, y compris au coin rentrant de 78°. Les couches
+limites de SALOME (\emph{ViscousLayers}) n'atteignaient que 7,5\,mm sur une peau anisotrope.
+
+Le dessus de couche sert ensuite de frontière intérieure au domaine tétraédrique. Il est identique pour les couches
+$10^{-5}$ et $2\cdot10^{-6}$ (même épaisseur) ; le fichier \code{base.mesh} (\code{top\_surf.py} + \code{vol\_top.geo})
+n'est utilisé que pour lui (réf.~2).
+
+\begin{figure}[!htbp]\centering
+\begin{subfigure}{0.48\textwidth}\includegraphics[width=\textwidth]{fig/ns_mesh_b.jpg}\caption{couche, demi-hauteur 2,5\,cm}\end{subfigure}\hfill
+\begin{subfigure}{0.48\textwidth}\includegraphics[width=\textwidth]{fig/ns_mesh_c.jpg}\caption{paroi, demi-hauteur 30\,µm}\end{subfigure}
+\caption{Couche de prismes (orange) et premiers tétraèdres (bleu) sur le bouclier vers $z=1$, coupe $y=0$ du maillage final.}
+\end{figure}
+
+%======================================================================
+\section{Évidement d'it5 et remplissage de la cavité}
+\begin{lstlisting}
+python carve.py adapt_eq2/it5/out.mesh base.mesh 0.05 carved.mesh     # -> pass0.mesh
+\end{lstlisting}
+\begin{enumerate}
+\item \textbf{Évidement :} on retire les tétraèdres d'it5 dont un sommet est à moins de 5\,cm du dessus de couche (distance aux
+sommets et aux centres des triangles du dessus).
+\item \textbf{Nettoyage} (au plus 30 tours) : on garde la plus grande composante connexe (adjacence par face) et on retire les
+tétraèdres qui touchent une arête ou un sommet non manifold de la surface de cavité.
+\item \textbf{Remplissage gmsh :} deux coques discrètes (paroi de cavité, dessus de couche), \code{geo.addSurfaceLoop} pour
+chacune, \code{geo.addVolume([l1, l2])}, Delaunay (\code{Algorithm3D = 1}) avec optimisation. Un volume discret donnait 0
+tétraèdre.
+\item \textbf{Recollage par coordonnées} (tolérance $10^{-12}$) : gmsh renumérote les nœuds ; tous ceux des deux coques doivent
+être retrouvés.
+\end{enumerate}
+Sortie : 1\,965\,695 tétraèdres d'it5 conservés + 137\,973 tétraèdres gmsh = 2\,103\,668 ; sphère d'it5 en réf.~1, dessus
+de couche en réf.~2.
+
+\begin{figure}[!htbp]\centering
+\begin{subfigure}{0.48\textwidth}\includegraphics[width=\textwidth]{fig/pass0_global.jpg}\caption{vue d'ensemble}\end{subfigure}\hfill
+\begin{subfigure}{0.48\textwidth}\includegraphics[width=\textwidth]{fig/pass0_zoom.jpg}\caption{bouclier vers $z=1$, demi-hauteur 12\,cm}\end{subfigure}
+\caption{\code{pass0.mesh}, coupe $y=0$ : tétraèdres conservés d'it5 (bleu) et remplissage gmsh (vert) ; en rouge, le dessus
+de la couche de prismes (la couche elle-même n'est pas dans ce fichier). En (b), à droite de la bande verte, la bande
+étirée du choc d'it5 est intacte.}
+\end{figure}
+
+%======================================================================
+\section{Remaillage anisotrope par \code{mmg3d}}
+\begin{lstlisting}
+DIR=mesh_B MMGOPT="-hgrad 1.3 -hgradreq -1" ./passes.sh 1 3
+\end{lstlisting}
+Chaque passe $k$ :
+\begin{enumerate}
+\item \code{metric\_interp\_lin.py adapt\_eq2/it5/in.mesh in.sol pass$\{k-1\}$.mesh in$k$} : pour chaque sommet du
+maillage courant, on cherche le tétraèdre source qui le contient (24 puis 400 candidats de centre le plus proche) et on
+interpole la métrique linéairement en log-euclidien ($\exp\sum_i\lambda_i\log M_i$). Environ 4\,500 sommets hors du
+domaine d'it5 (contre la couche) prennent la métrique du sommet le plus proche. Le dessus de couche est écrit en
+\code{RequiredTriangles} : il est figé.
+\item \code{mmg3d\_O3 in$k$.mesh -sol in$k$.sol -hgrad 1.3 -hgradreq -1} ; le fichier \code{in$k$.mmg3d} donne des tailles
+locales à la sphère (réf.~1 : $h_{\min}=0{,}05$, $h_{\max}=3$, hausd 0,2).
+\end{enumerate}
+
+\textbf{Le point clé est \code{-hgradreq -1}.} Dès qu'une surface est figée (\code{-nosurf} ou triangles requis),
+\code{mmg3d} applique par défaut une gradation de taille depuis les entités requises (\code{-hgradreq} 2,3). Elle écrase
+les tailles anisotropes dans tout le volume. Ni la méthode d'interpolation de la métrique, ni un fond de maillage déjà
+étiré n'y changent rien. Couper toute gradation (\code{-hgrad -1}) ne convient pas non plus.
+
+\begin{center}\small
+\begin{tabular}{llrrr}
+\toprule
+maillage & options \code{mmg3d} & tétraèdres & étirement médian & 90\textsuperscript{e} centile \\
+\midrule
+it5 (Euler) & boucle Euler & 2\,209\,194 & 13,3 & 24,1 \\
+\code{pass0} (it5 évidé + gmsh) & -- & 2\,103\,668 & 13,4 & 24,2 \\
+\code{pass1} & \code{-hgrad 1.3 -hgradreq -1} & 2\,045\,902 & 13,7 & 24,5 \\
+\code{pass2} & idem & 2\,022\,428 & 13,8 & 25,0 \\
+\code{pass3} (retenu) & idem & 2\,010\,406 & 13,9 & 25,0 \\
+\midrule
+premier maillage NS & \code{-nosurf -hgrad 1.3}, fond isotrope & 1\,750\,081 & 3,2 & 6,1 \\
+\bottomrule
+\end{tabular}
+\end{center}
+Étirement d'un tétraèdre : $\ell_{\max}^3/(6\sqrt2\,V)$ (1 pour un tétraèdre régulier), mesuré par \code{stretch.py} sur
+les tétraèdres de centre $0{,}28<x<0{,}40$, $|y|<0{,}3$, $0{,}6<z<1{,}2$ (bande du choc devant le bouclier).
+
+\begin{figure}[!htbp]\centering
+\begin{subfigure}{0.32\textwidth}\includegraphics[width=\textwidth]{fig/it5_shock.jpg}\caption{it5}\end{subfigure}\hfill
+\begin{subfigure}{0.32\textwidth}\includegraphics[width=\textwidth]{fig/pass0_shock.jpg}\caption{\code{pass0}}\end{subfigure}\hfill
+\begin{subfigure}{0.32\textwidth}\includegraphics[width=\textwidth]{fig/pass1_shock.jpg}\caption{\code{pass1}}\end{subfigure}\\[4pt]
+\begin{subfigure}{0.32\textwidth}\includegraphics[width=\textwidth]{fig/pass3_shock.jpg}\caption{\code{pass3} (retenu)}\end{subfigure}\hspace{1em}
+\begin{subfigure}{0.32\textwidth}\includegraphics[width=\textwidth]{fig/ns_shock_mesh_old.jpg}\caption{premier maillage NS (\code{-nosurf})}\end{subfigure}
+\caption{Maillage au choc devant le bouclier, coupe $y=0$, centre $(0{,}33 ; 0{,}9)$, demi-hauteur 12\,cm. La bande de
+tétraèdres étirés le long du choc est conservée à chaque passe ; elle avait disparu dans le premier maillage NS.}
+\end{figure}
+
+\begin{figure}[!htbp]\centering
+\begin{subfigure}{0.45\textwidth}\includegraphics[width=\textwidth]{fig/it5_zoom.jpg}\caption{it5 (traverse la couche)}\end{subfigure}\hfill
+\begin{subfigure}{0.45\textwidth}\includegraphics[width=\textwidth]{fig/pass3_zoom.jpg}\caption{\code{pass3}}\end{subfigure}
+\caption{Près de la paroi, vers $z=1$ (demi-hauteur 12\,cm) ; en rouge, le dessus de la couche de prismes. Après remaillage,
+les tétraèdres s'appuient exactement sur le dessus de couche.}
+\end{figure}
+
+%======================================================================
+\section{Assemblage et partition}
+\begin{lstlisting}
+spy.sh merge_layer.py bl2e6.npz pass3.mesh ard_v2.msh
+gmsh -0 ard_v2.msh -format msh41 -o ard_tet.msh
+subfv-gmsh ard_tet.msh -part 12 -part_split -part_ghosts -format msh4 -o ard_tet.msh
+\end{lstlisting}
+\code{merge\_layer.py} identifie par coordonnées les nœuds du dessus de couche et ceux de la réf.~2 des tétraèdres, et écrit
+les groupes physiques \code{wall\_surf} (paroi) et \code{side\_surf} (sphère). L'écart maximal à l'interface est de
+$8\cdot10^{-14}$\,m. Le format MSH4 est obligatoire pour la partition multi-rangs (en MSH2 le calcul passe en séquentiel
+mais échoue en parallèle).
+
+\begin{figure}[!htbp]\centering
+\includegraphics[width=0.6\textwidth]{fig/ns_mesh_a.jpg}
+\caption{Maillage final, coupe $y=0$ : prismes (orange) et tétraèdres (bleu), nez et épaule.}
+\end{figure}
+
+%======================================================================
+\section{Pièges rencontrés}
+\begin{itemize}
+\item \code{mmg3d} avec une surface figée et sans \code{-hgradreq -1} : perte de toute l'anisotropie (13 $\to$ 3), sans
+message d'erreur. Toujours mesurer l'étirement après remaillage.
+\item Partir d'un fond isotrope (\code{base.mesh}) avec \code{-nosurf} : même perte, quelle que soit l'interpolation de la
+métrique ; d'où l'évidement d'it5.
+\item gmsh : un volume discret entre deux coques donne 0 tétraèdre ; il faut des \emph{surface loops} géométriques. gmsh
+renumérote les nœuds : recoller par coordonnées.
+\item \code{mmgs} et peau grossière : facettes à 7\,mm de la CAO à l'épaule ; partir d'un maillage CAO fin et reprojeter.
+\item SALOME \emph{ViscousLayers} sur peau anisotrope : couche tronquée à 7,5\,mm ; remplacé par \code{bl\_extrude.py}.
+\end{itemize}
+
+\end{document}

@@ -1,0 +1,52 @@
+&INPUT_PARAM
+
+  ! ARD, Mach 24, V = 7212.43 m/s selon -x (incidence 20 deg portee par la geometrie)
+  meshfile_path='',
+  meshfile='prex_tet.msh'
+  rescale=.false.
+
+  n_iter_print=100
+  n_iter_write_sol=0
+  n_max_iter=NITER_X
+  final_res=1e-12
+
+  second_order = .false.
+  method = 0,
+  activate_diffusion = .false.
+
+  ! point-implicite : pas local, cfl par defaut (1e5)
+  local_time_step=.true.
+
+  use_sutherland = .true.
+
+  init_uniform=.true.,
+  sol_uniform=5.546e-5, 5519.35021267, 0.0, 4631.28472779, 3.11
+
+  n_bc=2,
+  bc_name='side_surf', 'wall_surf'
+  bc_type='inflow_pond', 'wall'
+  bc_val=5.546e-5, 5519.35021267, 0.0, 4631.28472779, 3.11
+  0., 0., 0., 0., 0.
+
+  ! a fournir meme en Euler : sans valeur, bc_type_V contient des octets non initialises
+  bc_type_V='', '',
+  bc_val_V=0., 0., 0.,
+  0., 0., 0.,
+  bc_type_T='', '',
+  bc_val_T=0., 0.,
+
+  bc_style = 2,
+  boundary_2d = .false.
+  exclude_bound_vert = .false.
+
+  scheme='multi_point_iso',
+
+  write_residual=.true.
+  n_iter_residual=10
+
+  compute_coeffs = .true.,
+  coeffs_surf = 2,
+  rhoinf = 5.546e-5,
+  vinf = 7205.,
+  pinf = 3.11,
+  /

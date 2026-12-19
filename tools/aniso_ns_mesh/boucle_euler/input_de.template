@@ -1,0 +1,54 @@
+&INPUT_PARAM
+
+  ! double ellipsoide (cas double_ellip_martin) : Mach 7,8, V = 1350,4 m/s, incidence 4 deg dans le plan (x,z)
+  meshfile_path='',
+  meshfile='de_tet.msh'
+  rescale=.false.
+
+  n_iter_print=100
+  n_iter_write_sol=0
+  n_max_iter=NITER_X
+  final_res=1e-12
+
+  second_order = .false.
+  method = 0,
+  activate_diffusion = .false.
+
+  ! point-implicite : pas local, cfl par defaut (1e5)
+  local_time_step=.true.
+
+  use_sutherland = .true.
+
+  init_uniform=.true.,
+  sol_uniform=8.25e-2, 1347.0926855989949, 0.0, -94.19789689635932, 1766.2648
+
+  n_bc=3,
+  bc_name='side_surf', 'wall_surf', 'outflow_surf'
+  bc_type='inflow_pond', 'wall', 'outflowsupersonic'
+  bc_val=8.25e-2, 1347.0926855989949, 0.0, -94.19789689635932, 1766.2648
+  0., 0., 0., 0., 0.
+  0., 0., 0., 0., 0.
+
+  ! a fournir meme en Euler : sans valeur, bc_type_V contient des octets non initialises
+  bc_type_V='', '', '',
+  bc_val_V=0., 0., 0.,
+  0., 0., 0.,
+  0., 0., 0.,
+  bc_type_T='', '', '',
+  bc_val_T=0., 0., 0.,
+
+  bc_style = 2,
+  boundary_2d = .false.
+  exclude_bound_vert = .false.
+
+  scheme='multi_point_iso',
+
+  write_residual=.true.
+  n_iter_residual=10
+
+  compute_coeffs = .true.,
+  coeffs_surf = 2,
+  rhoinf = 8.25e-2,
+  vinf = 1350.382,
+  pinf = 1766.2648,
+  /
