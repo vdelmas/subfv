@@ -52,7 +52,8 @@ program main
     call read_mesh_msh(mesh, meshfile_path, meshfile, &
         n_bc, bc_name, me, num_procs, mpi_send_recv)
     call build_mesh(mesh, num_procs, mpi_send_recv, .true., boundary_2d)
-    call compute_geometry_mesh(mesh, .true., boundary_2d)
+    call compute_geometry_mesh(mesh, .true., boundary_2d, me, num_procs, .false.)
+
     if (order >= 3) call compute_cell_moments(mesh)
 
     allocate(sol(5,mesh%n_elems))

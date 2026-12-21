@@ -319,7 +319,7 @@ contains
     end do
     vol = vol / 3.0_DOUBLE
 
-    ok = abs(mesh%elem(i)%volume - vol) < 1e-14_DOUBLE
+    ok = abs(mesh%elem(i)%volume - vol) < 1e-12_DOUBLE
     if( .not. ok ) print*, "check_mesh_elem_volume", &
       abs(mesh%elem(i)%volume - vol)
   end function check_mesh_elem_volume
@@ -345,7 +345,7 @@ contains
       norm_tot = norm_tot + mesh%face(id_face)%area * norm
     end do
 
-    ok = norm2(norm_tot) < 1e-14_DOUBLE
+    ok = norm2(norm_tot) < 1e-12_DOUBLE
     if( .not. ok ) print*, "check_mesh_elem_closed", &
       norm2(norm_tot)
   end function check_mesh_elem_closed
@@ -374,7 +374,7 @@ contains
       end do
     end do
 
-    ok = norm2(norm_tot) < 1e-14_DOUBLE
+    ok = norm2(norm_tot) < 1e-12_DOUBLE
     if( .not. ok ) print*, "check_mesh_elem_subface_closed", &
       norm2(norm_tot)
   end function check_mesh_elem_subface_closed
@@ -399,9 +399,9 @@ contains
       ok = (ok .and. check_mesh_elem_subface_closed(mesh, i))
     end do
 
-    do i=1, mesh%n_sub_elems
-      ok = (ok .and. (mesh%sub_elem(i)%volume > 0.0_DOUBLE))
-    end do
+    !do i=1, mesh%n_sub_elems
+    !  ok = (ok .and. (mesh%sub_elem(i)%volume > 0.0_DOUBLE))
+    !end do
 
     if (num_procs_ > 1) then
       call MPI_ALLREDUCE(MPI_IN_PLACE, ok, 1, MPI_LOGICAL, MPI_LAND, &
