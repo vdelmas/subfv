@@ -266,6 +266,86 @@ contains
     cp_prev = cp; q_prev = q
   end subroutine wall_residual
 
+  ! viscous force per unit area exerted by the fluid on each coeffs_surf face: tau = solver blocks (mu0corr),
+  ! tau_spc = -S_pc n (S_pc from the same sub-face velocities V_pcf); zero without diffusion
+  subroutine compute_wall_friction(mesh, sol, n_bdy_faces, face_ids, tau, tau_spc)
+    use ns_global_data_module, only: activate_diffusion
+    use mpi
+    use ns_vectorial_diffusion_module, only: build_momentum_diff_nodal_system, compute_mu
+    use linear_solver_module, only: eye3, tensor_product_3
+    implicit none
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
+    integer(kind=ENTIER), intent(in) :: n_bdy_faces
+    integer(kind=ENTIER), dimension(n_bdy_faces), intent(in) :: face_ids
+    real(kind=DOUBLE), dimension(3, n_bdy_faces), intent(out) :: tau, tau_spc
+
+    integer(kind=ENTIER) :: i, j, k, l, id_face, isw, iv, isec, iec, nsfn, nsen, isf, isf_loc
+    integer(kind=ENTIER) :: isw_loc, info, num_procs, mpi_ierr
+    real(kind=DOUBLE), dimension(:, :), allocatable :: N, S, S_tilde_T
+    real(kind=DOUBLE), dimension(:), allocatable :: B, Ve, Vf, mu_arr
+    integer(kind=ENTIER), dimension(:), allocatable :: ipiv
+    real(kind=DOUBLE), dimension(3, 3) :: Spc, tp
+    real(kind=DOUBLE), dimension(3) :: nw, nl, dV, F
+    real(kind=DOUBLE) :: mu0c, mu_c, vol
+
+    tau = 0.0_DOUBLE; tau_spc = 0.0_DOUBLE
+    if (.not. activate_diffusion) return
+    allocate (mu_arr(mesh%n_elems))
+    call MPI_COMM_SIZE(MPI_COMM_WORLD, num_procs, mpi_ierr)
+    call compute_mu(mesh, sol, num_procs, mu_arr, mu0c)
+
+    do i = 1, n_bdy_faces
+      id_face = face_ids(i)
+      do j = 1, mesh%face(id_face)%n_sub_faces
+        isw = mesh%face(id_face)%sub_face(j)
+        iv = mesh%sub_face(isw)%mesh_vert
+        isec = mesh%sub_face(isw)%left_sub_elem_neigh
+        iec = mesh%sub_elem(isec)%mesh_elem
+        isw_loc = mesh%sub_face(isw)%id_loc_around_node
+        nsfn = mesh%vert(iv)%n_sub_faces_neigh
+        nsen = mesh%vert(iv)%n_sub_elems_neigh
+        allocate (N(3*nsfn, 3*nsfn), S(3*nsfn, 3*nsen), S_tilde_T(3*nsen, 3*nsfn), B(3*nsfn), &
+          Ve(3*nsen), Vf(3*nsfn), ipiv(3*nsfn))
+        call build_momentum_diff_nodal_system(mesh, mu_arr, iv, N, S, S_tilde_T, B, mu0c)
+        do k = 1, nsen
+          l = mesh%sub_elem(mesh%vert(iv)%sub_elem_neigh(k))%mesh_elem
+          Ve(3*(k-1)+1:3*k) = sol(2:4, l)/sol(1, l)
+        end do
+        ! sub-face velocities, as in the solver: V_f = N^-1 (S V_e + B)
+        Vf = matmul(S, Ve) + B
+        call dgesv(3*nsfn, 1, N, 3*nsfn, ipiv, Vf, 3*nsfn, info)
+        if (info /= 0) Vf = 0.0_DOUBLE
+
+        ! force on the cell through the wall sub-face, solver blocks: sum_l blc(w,l) (V_l - V_c)
+        mu_c = mu_arr(iec); vol = mesh%sub_elem(isec)%volume
+        nw = mesh%sub_face(isw)%norm
+        F = 0.0_DOUBLE; Spc = 0.0_DOUBLE
+        k = mesh%sub_elem(isec)%id_loc_around_node
+        do l = 1, mesh%sub_elem(isec)%n_sub_faces
+          isf = mesh%sub_elem(isec)%sub_face(l)
+          isf_loc = mesh%sub_face(isf)%id_loc_around_node
+          nl = mesh%sub_face(isf)%norm
+          if (mesh%sub_face(isf)%left_sub_elem_neigh /= isec) nl = -nl
+          dV = Vf(3*(isf_loc-1)+1:3*isf_loc) - Ve(3*(k-1)+1:3*k)
+          tp = tensor_product_3(nl, nw)
+          F = F + mesh%sub_face(isw)%area*mesh%sub_face(isf)%area/vol &
+            *matmul(mu_c*dot_product(nw, nl)*eye3 + (mu_c - mu0c)*tp &
+            + (mu0c - (2.0_DOUBLE/3.0_DOUBLE)*mu_c)*transpose(tp), dV)
+          tp = tensor_product_3(dV, nl)
+          Spc = Spc + mesh%sub_face(isf)%area*(tp + transpose(tp) &
+            - (2.0_DOUBLE/3.0_DOUBLE)*dot_product(dV, nl)*eye3)
+        end do
+        Spc = Spc*mu_c/vol
+        tau(:, i) = tau(:, i) - F
+        tau_spc(:, i) = tau_spc(:, i) - mesh%sub_face(isw)%area*matmul(Spc, nw)
+        deallocate (N, S, S_tilde_T, B, Ve, Vf, ipiv)
+      end do
+      tau(:, i) = tau(:, i)/mesh%face(id_face)%area
+      tau_spc(:, i) = tau_spc(:, i)/mesh%face(id_face)%area
+    end do
+  end subroutine compute_wall_friction
+
   subroutine write_coeffs_vtu(mesh, filename, sol)
     use ns_global_data_module, only: compute_coeffs, coeffs_surf, &
       pinf, rhoinf, vinf, T0, bc_val_T, use_sutherland, mu_p
@@ -290,6 +370,7 @@ contains
     real(kind=DOUBLE), dimension(5) :: w
     integer(kind=ENTIER), dimension(:), allocatable :: face_ids
     real(kind=DOUBLE), dimension(:), allocatable :: cp, q, q_old
+    real(kind=DOUBLE), dimension(:, :), allocatable :: tau, tau_spc
 
     integer(kind=ENTIER) :: nsfn, nsen
     real(kind=DOUBLE), dimension(:, :), allocatable :: N, S, S_tilde
@@ -304,6 +385,8 @@ contains
     integer(kind=ENTIER) :: n_interior_elems, n_interior_vert
 
     call compute_wall_coeffs(mesh, sol, .true., n_bdy_faces, face_ids, cp, q, q_old)
+    allocate (tau(3, n_bdy_faces), tau_spc(3, n_bdy_faces))
+    call compute_wall_friction(mesh, sol, n_bdy_faces, face_ids, tau, tau_spc)
 
     !Write VTU Data
     call MPI_COMM_SIZE(MPI_COMM_WORLD, num_procs, mpi_ierr)
@@ -437,6 +520,25 @@ contains
       if( .not. mesh%elem(mesh%face(id_face)%left_neigh)%is_ghost ) then
         write (fn, *) q_old(i)/mesh%face(id_face)%area
       end if
+    end do
+    write(fn, *) "</DataArray>"
+
+    write(fn, *) "<DataArray type='Float64' Name='tau' format='ascii' NumberOfComponents='3'>"
+    do i = 1, n_bdy_faces
+      if( .not. mesh%elem(mesh%face(face_ids(i))%left_neigh)%is_ghost ) write (fn, *) tau(:, i)
+    end do
+    write(fn, *) "</DataArray>"
+
+    write(fn, *) "<DataArray type='Float64' Name='Cf' format='ascii' NumberOfComponents='1'>"
+    do i = 1, n_bdy_faces
+      if( .not. mesh%elem(mesh%face(face_ids(i))%left_neigh)%is_ghost ) &
+        write (fn, *) norm2(tau(:, i))/(0.5_DOUBLE*rhoinf*vinf**2)
+    end do
+    write(fn, *) "</DataArray>"
+
+    write(fn, *) "<DataArray type='Float64' Name='tau_spc' format='ascii' NumberOfComponents='3'>"
+    do i = 1, n_bdy_faces
+      if( .not. mesh%elem(mesh%face(face_ids(i))%left_neigh)%is_ghost ) write (fn, *) tau_spc(:, i)
     end do
     write(fn, *) "</DataArray>"
 
@@ -1133,6 +1235,9 @@ contains
       write(fn, *) "<PDataArray type='Float64' Name='Cp' NumberOfComponents='1'/>"
       write(fn, *) "<PDataArray type='Float64' Name='q' NumberOfComponents='1'/>"
       write(fn, *) "<PDataArray type='Float64' Name='q_old' NumberOfComponents='1'/>"
+      write(fn, *) "<PDataArray type='Float64' Name='tau' NumberOfComponents='3'/>"
+      write(fn, *) "<PDataArray type='Float64' Name='Cf' NumberOfComponents='1'/>"
+      write(fn, *) "<PDataArray type='Float64' Name='tau_spc' NumberOfComponents='3'/>"
       write(fn, *) "</PCellData>"
 
       do i=0, num_procs-1
