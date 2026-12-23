@@ -20,6 +20,8 @@ module ns_global_data_module
   real(kind=DOUBLE) :: mu0 = 1.716e-5_DOUBLE
   real(kind=DOUBLE) :: T0 = 273.15_DOUBLE
   real(kind=DOUBLE), parameter :: C0 = 110.4_DOUBLE
+  ! loi de Keyes pour l'azote (prioritaire sur Sutherland)
+  logical :: use_keyes = .FALSE.
 
   ! loi d'etat : 0 gaz parfait (gamma, Cv_p), tables d'air a l'equilibre (tools/eqair) : 1 eqair5, 2 Hansen
   integer :: eos_type = 0
@@ -447,7 +449,7 @@ contains
       zmin_dat, zmax_dat, &
       write_cell_size, &
       delta_mach_imp, &
-      mu_p, Cv_p, use_sutherland, &
+      mu_p, Cv_p, use_sutherland, use_keyes, &
       mu0, T0, eos_type, eos_table, &
       cfl, tmax, &
       thermal_couette

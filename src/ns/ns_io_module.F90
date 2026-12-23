@@ -500,7 +500,7 @@ contains
     use ns_euler_zb_module, only: compute_nodal_pressure_LS, compute_nodal_velocity_LS, &
       compute_corr2, compute_corr_ducros, compute_corr_pressure, compute_corr_pressure_div
     use ns_euler_recon_module, only: omega_ducros
-    use ns_vectorial_diffusion_module, only: mu_sutherland
+    use ns_vectorial_diffusion_module, only: mu_sutherland, mu_keyes
     use linear_solver_module
     use ns_mesh_metric_module, only: compute_hessian
     implicit none
@@ -909,7 +909,9 @@ contains
     write(fn, *) "<DataArray type='Float64' Name='mu' format='ascii' NumberOfComponents='1'>"
     do i=1, mesh%n_elems
       if( .not. mesh%elem(i)%is_ghost ) then
-        if( use_sutherland ) then
+        if( use_keyes ) then
+          write (fn, *) mu_keyes(sol(:, i))
+        else if( use_sutherland ) then
           write (fn, *) mu_sutherland(sol(:, i))
         else
           write (fn, *) mu_p

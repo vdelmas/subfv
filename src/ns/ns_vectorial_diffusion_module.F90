@@ -349,7 +349,7 @@ contains
 
   subroutine compute_mu(mesh, sol, num_procs, mu_arr, mu0corr)
     use mpi
-    use ns_global_data_module, only: use_sutherland, mu_p, eos_type, kap_arr
+    use ns_global_data_module, only: use_sutherland, use_keyes, mu_p, eos_type, kap_arr
     use ns_euler_primitives_module, only: eos_transport
     implicit none
 
@@ -370,6 +370,14 @@ contains
         e = sol(5, id_elem)/sol(1, id_elem) &
           - 0.5_DOUBLE*dot_product(sol(2:4, id_elem), sol(2:4, id_elem))/sol(1, id_elem)**2
         call eos_transport(sol(1, id_elem), e, mu_arr(id_elem), kap_arr(id_elem))
+        mu0corr = min(mu0corr, mu_arr(id_elem))
+      end do
+      if (num_procs > 1) call MPI_ALLREDUCE(MPI_IN_PLACE, mu0corr, 1, &
+        MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
+    else if (use_keyes) then
+      mu0corr = 1e12_DOUBLE
+      do id_elem = 1, mesh%n_elems
+        mu_arr(id_elem) = mu_keyes(sol(:, id_elem))
         mu0corr = min(mu0corr, mu_arr(id_elem))
       end do
       if (num_procs > 1) call MPI_ALLREDUCE(MPI_IN_PLACE, mu0corr, 1, &
@@ -399,4 +407,16 @@ contains
     T = temp_u(sol)
     mu_sutherland = mu0*(T/T0)**(1.5_DOUBLE)*(T0 + C0)/(T + C0)
   end function mu_sutherland
+
+  ! Keyes, azote : mu = 1.418e-6 sqrt(T)/(1 + (116.4/T) 10^(-5/T))
+  pure function mu_keyes(sol)
+    use ns_euler_primitives_module, only: temp_u
+    implicit none
+    real(kind=DOUBLE), dimension(5), intent(in) :: sol
+
+    real(kind=DOUBLE) :: mu_keyes, T
+
+    T = temp_u(sol)
+    mu_keyes = 1.418e-6_DOUBLE*sqrt(T)/(1.0_DOUBLE + 116.4_DOUBLE/T*10.0_DOUBLE**(-5.0_DOUBLE/T))
+  end function mu_keyes
 end module ns_vectorial_diffusion_module
