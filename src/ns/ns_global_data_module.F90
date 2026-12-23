@@ -7,7 +7,7 @@ module ns_global_data_module
 
   !Default values
   real(kind=DOUBLE), parameter :: gamma = 1.4_DOUBLE 
-  real(kind=DOUBLE), parameter :: Prandtl = 0.71_DOUBLE !Used to deduce kappa
+  real(kind=DOUBLE) :: Prandtl = 0.71_DOUBLE !Used to deduce kappa (namelist)
   real(kind=DOUBLE) :: Cv_p = 720.19471_DOUBLE
   ! terme V/dt ajoute par maille pour que la diffusion point-implicite soit a diagonale dominante
   real(kind=DOUBLE), dimension(:), allocatable :: diff_dom, diff_dom_mom
@@ -19,7 +19,7 @@ module ns_global_data_module
   logical :: use_sutherland = .FALSE.
   real(kind=DOUBLE) :: mu0 = 1.716e-5_DOUBLE
   real(kind=DOUBLE) :: T0 = 273.15_DOUBLE
-  real(kind=DOUBLE), parameter :: C0 = 110.4_DOUBLE
+  real(kind=DOUBLE) :: C0 = 110.4_DOUBLE ! constante de Sutherland (namelist, air par defaut)
   ! loi de Keyes pour l'azote (prioritaire sur Sutherland)
   logical :: use_keyes = .FALSE.
 
@@ -450,7 +450,7 @@ contains
       write_cell_size, &
       delta_mach_imp, &
       mu_p, Cv_p, use_sutherland, use_keyes, &
-      mu0, T0, eos_type, eos_table, &
+      mu0, T0, C0, Prandtl, eos_type, eos_table, &
       cfl, tmax, &
       thermal_couette
 
