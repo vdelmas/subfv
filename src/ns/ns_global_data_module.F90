@@ -320,6 +320,8 @@ module ns_global_data_module
   integer :: split_eps = 12
   ! multi_point_split : a108 (compute_split_a108_around_vert) ; .false. gives the previous multi_point_split
   logical :: split_a108 = .true.
+  ! multi_point_split : v103 (sign share + mirrored wall node, compute_split_v103_around_vert) ; .false. gives a108
+  logical :: split_v103 = .true.
   ! corr forms of AM/AMISO: 1 = dimensionally corrected (default), 0 = legacy (reproduces bc7e1e62)
   integer :: zb_corr_dim = 1
   ! multi_point_ener*: relax the specific INTERNAL energy eps = E - |u|^2/2 instead of the total
@@ -420,7 +422,7 @@ contains
       wip_diss, zb_pdiv, &
       local_time_step, ener_lambda_pos, ener_dump_sides, &
       mpp_eps_diag, zb_adv_woeps, zb_adv_jump, zb_corr_target, &
-      zb_corr_form, zb_corr_dim, split_eps, split_a108, &
+      zb_corr_form, zb_corr_dim, split_eps, split_a108, split_v103, &
       use_anderson, aa_depth, aa_start, ener_internal, ener_pstar, &
       bc_style, boundary_2d, &
       write_residual, n_iter_residual, &
