@@ -1,0 +1,35 @@
+#!/bin/bash
+# Toro (2001) 1D Riemann tests 1-5 in the 2D code: subfvswe vs the exact solution.
+# usage: run.sh TEST(1..5) MESH(quad|tri) [TOL]
+set -e
+T=$1; MESH=$2; TOL=${3:-1}
+NPROC=${NPROCS:-4}
+#        x0  hL   uL    hR   uR   tmax
+case $T in
+  1) P="10  1.0  2.5   0.1  0.0  7.0" ;;
+  2) P="25  1.0 -5.0   1.0  5.0  2.5" ;;
+  3) P="20  1.0  0.0   0.0  0.0  4.0" ;;
+  4) P="30  0.0  0.0   1.0  0.0  4.0" ;;
+  5) P="25  0.1 -3.0   0.1  3.0  5.0" ;;
+esac
+set -- $P
+X0=$1; HL=$2; UL=$3; HR=$4; UR=$5; TMAX=$6
+OUT=outputs/test${T}_$MESH
+mkdir -p $OUT && cd $OUT
+rm -f swe_final_*.dat *swe_*.vtu swe_*.pvtu
+Q=$([ "$MESH" = quad ] && echo 1 || echo 0)
+gmsh -2 ../../channel.geo -setnumber quad $Q -format cgns -o channel.cgns > gmsh.log
+cat > input_data.f <<EOI
+&INPUT_PARAM
+  meshfile='channel.cgns'
+  n_bc=3, bc_name='left','right','wall', bc_type='transmissive','transmissive','wall'
+  g=9.8, cfl=0.9, tmax=$TMAX, n_output=4
+  init='riemann_x', x0=$X0, h_l=$HL, u_l=$UL, h_r=$HR, u_r=$UR
+  prefix='swe'
+  /
+EOI
+mpirun ${MPIRUN_FLAGS} -np $NPROC ../../../../build/subfvswe > log.txt
+grep "\[swe\]" log.txt
+python3 ../../exact_swe.py $HL $UL $HR $UR $X0 $TMAX 9.8 swe profile | tee err.txt
+python3 -c "import sys; e=float(open('err.txt').read().split('=')[1].split()[0]); sys.exit(0 if e < $TOL else 1)"
+echo "PASSED"

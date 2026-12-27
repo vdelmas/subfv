@@ -282,6 +282,9 @@ target_link_libraries(subfvshockadapt  shock_adapt)
 if(SUBFV_ENABLE_CGNS)
   add_executable(subfvmesh2dtest src/mesh2d/mesh2d_test_main.F90)
   target_link_libraries(subfvmesh2dtest core)
+  # 2D shallow water (CuteFlow-like) on native 2D CGNS meshes
+  add_executable(subfvswe src/swe/swe_module.F90 src/swe/swe_main.F90)
+  target_link_libraries(subfvswe core)
 endif()
 
 install(TARGETS subfvns subfvshear subfvacoustic subfvlagrange subfvgreshoconv subfvrbf subfvale subfvshockadapt
