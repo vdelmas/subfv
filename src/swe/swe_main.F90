@@ -298,8 +298,9 @@ contains
   ! M = sum l n (x_r - x_l) over the interior faces between two wet cells around the node
   ! (eta is undefined in a dry cell; exact for linear w), zero on boundary nodes. Cell
   ! gradient = sum vol_p G_p / (eps + |G_p|), normalised (subfveuler method 4, eps = (|K|/|dK|)^2). One factor
-  ! on all gradients keeps h, u, v at the face centres in their neighbourhood bounds relaxed
-  ! by 1 % (h: of h_min/h_max, so h >= 0; u, v: of the range), and h_face >= h_cell / 2.
+  ! per variable keeps h, u, v at the face centres in their neighbourhood bounds relaxed by 1 %
+  ! (h: of h_min/h_max, so h >= 0; u, v: of the range), and h_face >= h_cell / 2; a shared factor
+  ! let a round-off-level component (v in a 1D flow) set the limiting of all, and stalled steady states.
   ! First order (no gradient) where h varies by more than a factor 2 around the cell
   ! (h_min < h_max / 2): fronts and the vanishing water tail ahead of a dry front, where
   ! hu/h drifts at second order (scale-free criterion, no depth threshold).
@@ -315,7 +316,8 @@ contains
     real(kind=DOUBLE), dimension(2, 3) :: rhs
     real(kind=DOUBLE), dimension(3) :: dw, wsum
     real(kind=DOUBLE), dimension(2) :: n, dx
-    real(kind=DOUBLE) :: det, wgt, omega
+    real(kind=DOUBLE) :: det, wgt
+    real(kind=DOUBLE), dimension(3) :: omega
     real(kind=DOUBLE), dimension(3) :: wmin, wmax, wc, dwf
     real(kind=DOUBLE), dimension(2) :: rng
 
@@ -386,13 +388,15 @@ contains
         dwf = matmul(mesh%face(f)%coord(1:2) - mesh%elem(i)%coord(1:2), grad(:, :, i))
         do m = 1, 3
           if (dwf(m) < 0.0_DOUBLE) then
-            omega = min(omega, max(0.0_DOUBLE, (wc(m) - wmin(m))/(-dwf(m))))
+            omega(m) = min(omega(m), max(0.0_DOUBLE, (wc(m) - wmin(m))/(-dwf(m))))
           else if (dwf(m) > 0.0_DOUBLE) then
-            omega = min(omega, max(0.0_DOUBLE, (wmax(m) - wc(m))/dwf(m)))
+            omega(m) = min(omega(m), max(0.0_DOUBLE, (wmax(m) - wc(m))/dwf(m)))
           end if
         end do
       end do
-      grad(:, :, i) = omega*grad(:, :, i)
+      do m = 1, 3
+        grad(:, m, i) = omega(m)*grad(:, m, i)
+      end do
     end do
   end subroutine compute_gradients
 
