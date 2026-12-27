@@ -25,22 +25,23 @@ program swe_main
   real(kind=DOUBLE), dimension(:, :, :), allocatable :: grad, gnod
   real(kind=DOUBLE), dimension(:), allocatable :: z_vert, zb, slam, uc, vc
   real(kind=DOUBLE), dimension(0:MAX_BC) :: qbc, len_bc
-  real(kind=DOUBLE) :: t, dt, t_out, vol0, t0, dt_min, u_max, h_min, t_loop, n_own, imbalance
+  real(kind=DOUBLE) :: t, dt, t_out, vol0, t0, dt_min, u_max, h_min, t_loop, n_own
+  real(kind=DOUBLE), dimension(2) :: rnorm, rmax
 
   character(len=255) :: meshfile_path = '', meshfile = 'mesh.cgns', init = 'riemann_x', prefix = 'swe'
-  integer(kind=ENTIER) :: n_bc = 0, n_output = 1, n_iter_print = 1000
+  integer(kind=ENTIER) :: n_bc = 0, n_output = 1, n_iter_print = 1000, n_iter_residual = 100, fn_res
   character(len=255), dimension(MAX_BC) :: bc_name = '', bc_type = 'wall'
   real(kind=DOUBLE), dimension(MAX_BC) :: bc_val = 0.0_DOUBLE
   real(kind=DOUBLE) :: g = 9.81_DOUBLE, cfl = 0.9_DOUBLE, tmax = 1.0_DOUBLE, manning = 0.0_DOUBLE
   real(kind=DOUBLE) :: x0 = 0.0_DOUBLE, h_l = 1.0_DOUBLE, u_l = 0.0_DOUBLE, v_l = 0.0_DOUBLE
   real(kind=DOUBLE) :: h_r = 1.0_DOUBLE, u_r = 0.0_DOUBLE, v_r = 0.0_DOUBLE, eta0 = 1.0_DOUBLE
   logical :: second_order = .false.
-  ! steady state: stop once |net discharge through the open BCs| / inflow < steady_tol
-  ! (checked every n_iter_print steps; 0 = off)
+  ! residual.dat written every n_iter_residual steps (as subfvns); steady state: stop once the L2 norms
+  ! of dh/dt and |d(hu,hv)/dt| over a full step are below steady_tol times their maximum (0 = off)
   real(kind=DOUBLE) :: steady_tol = 0.0_DOUBLE
   namelist /INPUT_PARAM/ meshfile_path, meshfile, n_bc, bc_name, bc_type, bc_val, g, cfl, tmax, &
     manning, init, x0, h_l, u_l, v_l, h_r, u_r, v_r, eta0, n_output, prefix, n_iter_print, second_order, &
-    steady_tol
+    steady_tol, n_iter_residual
 
   call MPI_INIT(mpi_ierr)
   call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
@@ -78,6 +79,9 @@ program swe_main
   t_out = tmax/real(max(n_output, 1), DOUBLE)
   n_own = real(count(.not. mesh%elem(1:ne)%is_ghost), DOUBLE)
   call MPI_ALLREDUCE(MPI_IN_PLACE, n_own, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+  rmax = 0.0_DOUBLE
+  rnorm = 0.0_DOUBLE
+  call open_residual_file(me, n_bc, bc_name, bck, fn_res)
   t_loop = MPI_WTIME()
   do while (t < tmax*(1.0_DOUBLE - 1e-12_DOUBLE))
     call stage_residual(mesh, mpi_send_recv, sol, zb, g, bck, bc_val, len_bc, second_order, &
@@ -85,7 +89,7 @@ program swe_main
     dt = compute_dt(mesh, slam, cfl)
     dt_min = min(dt_min, dt)
     dt = min(dt, real(i_out + 1, DOUBLE)*t_out - t)
-    if (second_order) sol0 = sol
+    sol0 = sol
     call update(mesh, g, manning, dt, res, sol, n_neg, u_max, h_min)
     call mpi_memory_exchange(mpi_send_recv, ne, 3_ENTIER, sol)
     if (second_order) then
@@ -98,11 +102,14 @@ program swe_main
     end if
     t = t + dt
     iter = iter + 1
-    if (mod(iter, n_iter_print) == 0) then
-      call print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc, imbalance)
-      if (imbalance < steady_tol) then
-        if (me == 0) print '(a,es10.3,a,es10.3)', " [swe] steady state: net/inflow discharge ", &
-          imbalance, " < steady_tol ", steady_tol
+    if (mod(iter, n_iter_print) == 0) &
+      call print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc, rnorm/max(rmax, tiny(1.0_DOUBLE)))
+    if (mod(iter, n_iter_residual) == 0) then
+      rnorm = step_norms(mesh, sol, sol0, dt)
+      rmax = max(rmax, rnorm)
+      call write_residual(me, fn_res, iter, t, MPI_WTIME() - t_loop, rnorm, rmax, n_bc, bck, qbc)
+      if (maxval(rnorm/max(rmax, tiny(1.0_DOUBLE))) < steady_tol) then
+        if (me == 0) print '(a,es10.3)', " [swe] steady state: relative residuals of h and (hu,hv) below ", steady_tol
         exit
       end if
     end if
@@ -115,7 +122,8 @@ program swe_main
   t_loop = MPI_WTIME() - t_loop
   ! stopped before tmax (steady state): the final state is written too
   if (t < tmax*(1.0_DOUBLE - 1e-12_DOUBLE)) call write_output(mesh, sol, zb, prefix, i_out + 1)
-  call print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc, imbalance)
+  call print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc, rnorm/max(rmax, tiny(1.0_DOUBLE)))
+  if (me == 0) close (fn_res)
   call MPI_ALLREDUCE(MPI_IN_PLACE, n_neg, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
   call MPI_ALLREDUCE(MPI_IN_PLACE, u_max, 1, MPI_DOUBLE_PRECISION, MPI_MAX, MPI_COMM_WORLD, mpi_ierr)
   call MPI_ALLREDUCE(MPI_IN_PLACE, h_min, 1, MPI_DOUBLE_PRECISION, MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
@@ -547,15 +555,68 @@ contains
     call MPI_ALLREDUCE(MPI_IN_PLACE, total_volume, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
   end function total_volume
 
-  ! Time, step and outgoing discharge of every non-wall BC (inflow negative); imbalance =
-  ! |sum of these discharges| / inflow (huge without inflow), same value on every rank.
-  subroutine print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc_loc, imbalance)
+  ! residual.dat on rank 0, with a header naming the columns.
+  subroutine open_residual_file(me, n_bc, bc_name, bck, fn)
+    integer(kind=ENTIER), intent(in) :: me, n_bc
+    character(len=*), dimension(:), intent(in) :: bc_name
+    integer(kind=ENTIER), dimension(0:), intent(in) :: bck
+    integer(kind=ENTIER), intent(out) :: fn
+    integer(kind=ENTIER) :: k
+    fn = -1
+    if (me /= 0) return
+    open (newunit=fn, file="residual.dat", status="replace")
+    write (fn, '(a)', advance='no') "# iter t wall_s res_h res_q res_h/max res_q/max"
+    do k = 1, n_bc
+      if (bck(k) /= BC_WALL) write (fn, '(a,a)', advance='no') " Q_", trim(bc_name(k))
+    end do
+    write (fn, *)
+  end subroutine open_residual_file
+
+  ! One residual.dat line: L2 residuals of h and (hu,hv), relative to their maximum, open-BC discharges.
+  subroutine write_residual(me, fn, iter, t, wall, rnorm, rmax, n_bc, bck, qbc_loc)
+    integer(kind=ENTIER), intent(in) :: me, fn, iter, n_bc
+    real(kind=DOUBLE), intent(in) :: t, wall
+    real(kind=DOUBLE), dimension(2), intent(in) :: rnorm, rmax
+    integer(kind=ENTIER), dimension(0:), intent(in) :: bck
+    real(kind=DOUBLE), dimension(0:), intent(in) :: qbc_loc
+    real(kind=DOUBLE), dimension(0:size(qbc_loc) - 1) :: q
+    integer(kind=ENTIER) :: k, ierr
+    call MPI_ALLREDUCE(qbc_loc, q, size(q), MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
+    if (me /= 0) return
+    write (fn, '(i10,es16.8,es12.4,4es14.6)', advance='no') iter, t, wall, rnorm, rnorm/max(rmax, tiny(1.0_DOUBLE))
+    do k = 1, n_bc
+      if (bck(k) /= BC_WALL) write (fn, '(es15.7)', advance='no') q(k)
+    end do
+    write (fn, *)
+    flush (fn)
+  end subroutine write_residual
+
+  ! Area-weighted L2 norms of dh/dt and |d(hu,hv)/dt| over the last full step (friction included).
+  function step_norms(mesh, sol, sol0, dt) result(r)
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(:, :), intent(in) :: sol, sol0
+    real(kind=DOUBLE), intent(in) :: dt
+    real(kind=DOUBLE), dimension(2) :: r
+    integer(kind=ENTIER) :: k, ierr
+    r = 0.0_DOUBLE
+    do k = 1, mesh%n_elems
+      if (mesh%elem(k)%is_ghost) cycle
+      r(1) = r(1) + mesh%elem(k)%volume*(sol(1, k) - sol0(1, k))**2
+      r(2) = r(2) + mesh%elem(k)%volume*((sol(2, k) - sol0(2, k))**2 + (sol(3, k) - sol0(3, k))**2)
+    end do
+    call MPI_ALLREDUCE(MPI_IN_PLACE, r, 2, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
+    r = sqrt(r)/dt
+  end function step_norms
+
+  ! Time, step, outgoing discharge of every non-wall BC (inflow negative), net discharge /
+  ! inflow, and the residuals of h and (hu,hv) relative to their maximum over the run.
+  subroutine print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc_loc, rrel)
     integer(kind=ENTIER), intent(in) :: me, iter, n_bc
     real(kind=DOUBLE), intent(in) :: t, dt
     character(len=*), dimension(:), intent(in) :: bc_name
     integer(kind=ENTIER), dimension(0:), intent(in) :: bck
     real(kind=DOUBLE), dimension(0:), intent(in) :: qbc_loc
-    real(kind=DOUBLE), intent(out) :: imbalance
+    real(kind=DOUBLE), dimension(2), intent(in) :: rrel
     integer(kind=ENTIER) :: k, ierr
     real(kind=DOUBLE) :: qnet, qin
     real(kind=DOUBLE), dimension(0:size(qbc_loc) - 1) :: qbc
@@ -567,15 +628,13 @@ contains
       qnet = qnet + qbc(k)
       qin = qin - min(qbc(k), 0.0_DOUBLE)
     end do
-    imbalance = huge(1.0_DOUBLE)
-    if (qin > 0.0_DOUBLE) imbalance = abs(qnet)/qin
     if (me /= 0) return
     write (*, '(a,i8,a,es12.5,a,es10.3)', advance='no') " it ", iter, "  t ", t, "  dt ", dt
     do k = 1, n_bc
       if (bck(k) /= BC_WALL) write (*, '(a,a,a,es11.4)', advance='no') "  Q_", trim(bc_name(k)), " ", qbc(k)
     end do
-    if (qin > 0.0_DOUBLE) write (*, '(a,es10.3)', advance='no') "  |net|/in ", imbalance
-    write (*, *)
+    if (qin > 0.0_DOUBLE) write (*, '(a,es10.3)', advance='no') "  |net|/in ", abs(qnet)/qin
+    write (*, '(a,2es10.3)') "  res/max ", rrel
   end subroutine print_status
 
   subroutine write_output(mesh, sol, zb, prefix, k)
