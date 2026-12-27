@@ -2,6 +2,7 @@ module mesh_geometry_module
   use precision_module
   use mesh_module
   use mpi_module
+  use mesh2d_geometry_module, only: mesh_is_2d, compute_geometry_mesh_2d, check_mesh_2d
   implicit none
 
   private
@@ -30,6 +31,13 @@ contains
 
     do_check_ = .true.
     if (present(do_check)) do_check_ = do_check
+
+    ! native 2D mesh (faces are edges): planimetric geometry, b2d not needed
+    if (mesh_is_2d(mesh)) then
+      call compute_geometry_mesh_2d(mesh, use_sub_entities)
+      if (do_check_) call check_mesh_2d_or_stop(mesh, use_sub_entities, me, num_procs)
+      return
+    end if
 
     do i=1, mesh%n_faces
       mesh%face(i)%coord = compute_face_centroid(mesh, i)
@@ -491,6 +499,22 @@ contains
     if( .not. ok ) print*, "check_mesh_elem_subface_closed", &
       norm2(norm_tot)
   end function check_mesh_elem_subface_closed
+
+  subroutine check_mesh_2d_or_stop(mesh, use_sub_entities, me, num_procs)
+    type(mesh_type), intent(in) :: mesh
+    logical, intent(in) :: use_sub_entities
+    integer(kind=ENTIER), optional, intent(in) :: me, num_procs
+    integer(kind=ENTIER) :: me_, num_procs_
+
+    me_        = 0; if (present(me))        me_        = me
+    num_procs_ = 1; if (present(num_procs)) num_procs_ = num_procs
+    if (check_mesh_2d(mesh, use_sub_entities, me_, num_procs_, .false.) > 0) then
+      if (me_ == 0) print*, "MESH GEOMETRY IS NOT OK (2D), &
+        DO NOT TRY TO CIRCUMVENT THIS WARNING &
+        WITH ANY KIND OF HOPE THAT THE CODE WILL WORK !"
+      error stop
+    end if
+  end subroutine check_mesh_2d_or_stop
 
   subroutine check_mesh(mesh, me, num_procs)
     use mpi

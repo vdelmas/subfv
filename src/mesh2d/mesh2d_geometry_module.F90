@@ -7,9 +7,22 @@ module mesh2d_geometry_module
   implicit none
 
   private
-  public :: mesh2d_extract_bathy, compute_geometry_mesh_2d, check_mesh_2d
+  public :: mesh2d_extract_bathy, compute_geometry_mesh_2d, check_mesh_2d, mesh_is_2d
 
 contains
+
+  ! A 2D mesh is one whose faces are all edges.
+  logical function mesh_is_2d(mesh)
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER) :: i
+    mesh_is_2d = (mesh%n_faces > 0)
+    do i = 1, mesh%n_faces
+      if (mesh%face(i)%n_vert /= 2) then
+        mesh_is_2d = .false.
+        return
+      end if
+    end do
+  end function mesh_is_2d
 
   subroutine fatal2d(msg)
     character(len=*), intent(in) :: msg
@@ -79,7 +92,7 @@ contains
     end do
   end subroutine mesh2d_extract_bathy
 
-  ! Same outputs as compute_geometry_mesh, from 2D formulas; coord(3) must be 0.
+  ! Same outputs as compute_geometry_mesh, from 2D (planimetric) formulas: coord(3) is ignored.
   subroutine compute_geometry_mesh_2d(mesh, use_sub_entities)
     type(mesh_type), intent(inout) :: mesh
     logical, intent(in) :: use_sub_entities
@@ -126,7 +139,7 @@ contains
       nrm = sgn(ie)*[d(2), -d(1)]/len
       mesh%face(i)%area = len
       mesh%face(i)%norm = [nrm(1), nrm(2), 0.0_DOUBLE]
-      mesh%face(i)%coord = 0.5_DOUBLE*(mesh%vert(iv1)%coord + mesh%vert(iv2)%coord)
+      mesh%face(i)%coord = [0.5_DOUBLE*(mesh%vert(iv1)%coord(1:2) + mesh%vert(iv2)%coord(1:2)), 0.0_DOUBLE]
     end do
 
     if (use_sub_entities) then
@@ -169,11 +182,12 @@ contains
   end subroutine compute_geometry_mesh_2d
 
   ! Closure, orientation and corner-sum checks on owned cells; returns the global
-  ! number of failures (worst relative errors printed by rank 0).
-  integer(kind=ENTIER) function check_mesh_2d(mesh, use_sub_entities, me) result(nfail)
+  ! number of failures (worst errors printed by rank 0 if verbose). MPI only if num_procs > 1.
+  integer(kind=ENTIER) function check_mesh_2d(mesh, use_sub_entities, me, num_procs, verbose) result(nfail)
     type(mesh_type), intent(in) :: mesh
     logical, intent(in) :: use_sub_entities
-    integer(kind=ENTIER), intent(in) :: me
+    integer(kind=ENTIER), intent(in) :: me, num_procs
+    logical, intent(in) :: verbose
 
     integer(kind=ENTIER) :: i, j, iface, nloc(3), nglob(3), mpi_ierr
     real(kind=DOUBLE), dimension(2) :: clos
@@ -212,9 +226,13 @@ contains
         if (abs(mesh%face(mesh%elem(i)%face(j))%norm(3)) > 0.0_DOUBLE) nloc(2) = nloc(2) + 1
       end do
     end do
-    call MPI_ALLREDUCE(nloc, nglob, 3, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
-    call MPI_REDUCE(emax, gmax, 4, MPI_DOUBLE_PRECISION, MPI_MAX, 0, MPI_COMM_WORLD, mpi_ierr)
-    if (me == 0) then
+    nglob = nloc
+    gmax = emax
+    if (num_procs > 1) then
+      call MPI_ALLREDUCE(nloc, nglob, 3, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+      call MPI_REDUCE(emax, gmax, 4, MPI_DOUBLE_PRECISION, MPI_MAX, 0, MPI_COMM_WORLD, mpi_ierr)
+    end if
+    if (me == 0 .and. verbose) then
       print '(a,i0,a,es9.2)', " [mesh2d] closure sum(l n_out)/perimeter > 1e-12: ", nglob(1), &
         " cells, max ", gmax(1)
       print '(a,i0)', " [mesh2d] inward or non-planar normals: ", nglob(2)

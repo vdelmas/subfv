@@ -45,7 +45,7 @@ program mesh2d_test
   call build_mesh(mesh, num_procs, mpi_send_recv, .true., .false.)
   call mesh2d_extract_bathy(mesh, z_vert, z_elem)
   call compute_geometry_mesh_2d(mesh, .true.)
-  nfail = check_mesh_2d(mesh, .true., me)
+  nfail = check_mesh_2d(mesh, .true., me, num_procs, .true.)
 
   ! global sums on owned cells: count, area, bathymetry volume, dual areas of owned-cell corners
   loc_s = 0.0_DOUBLE

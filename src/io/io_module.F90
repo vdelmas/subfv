@@ -257,6 +257,7 @@ contains
     use mpi
     use mpi_module
     use mesh_module
+    use mesh2d_geometry_module, only: mesh_is_2d
     implicit none
 
     type(mesh_type) :: mesh
@@ -272,7 +273,9 @@ contains
 
     integer(kind=ENTIER), dimension(:), allocatable :: id_vert_no_ghost
     integer(kind=ENTIER), dimension(:), allocatable :: local_id_vert_no_ghost
+    logical :: is2d
 
+    is2d = mesh_is_2d(mesh)
     call MPI_COMM_SIZE(MPI_COMM_WORLD, num_procs, mpi_ierr)
     call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
 
@@ -370,6 +373,18 @@ contains
     end do
 
     write(fn_vtu, *) "</DataArray>"
+
+    ! 2D mesh: polygons (7) from the cell vertex loop, no face lists
+    if (is2d) then
+      write(fn_vtu, *) "<DataArray type='UInt8' Name='types' format='ascii' &
+        &RangeMin='7' RangeMax='7'>"
+      do i=1, mesh%n_elems
+        if( .not. mesh%elem(i)%is_ghost ) write(fn_vtu, *) 7
+      end do
+      write(fn_vtu, *) "</DataArray>"
+      write(fn_vtu, *) "</Cells>"
+      return
+    end if
 
     write(fn_vtu, *) "<DataArray type='UInt8' Name='types' format='ascii' &
       &RangeMin='42' RangeMax='42'>"
