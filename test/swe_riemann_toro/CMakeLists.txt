@@ -1,8 +1,8 @@
-# subfvswe: Toro (2001) 1D Riemann tests 1-5 on quads and triangles vs the exact solution;
+# subfvswe: Toro (2001) 1D Riemann tests 1-5 (+ 6-7: bore over a thin layer) vs the exact solution;
 # tolerance on L1(h)/hmax ~ 1.5x the first-order error at nx = 500
 if(SUBFV_ENABLE_CGNS)
-  set(TOLS 4e-3 2e-2 6e-3 6e-3 2.5e-2)
-  foreach(T RANGE 1 5)
+  set(TOLS 4e-3 2e-2 6e-3 6e-3 2.5e-2 7e-3 7e-3)
+  foreach(T RANGE 1 7)
     math(EXPR IDX "${T} - 1")
     list(GET TOLS ${IDX} TOL)
     foreach(MESH quad tri)

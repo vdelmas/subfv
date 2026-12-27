@@ -14,7 +14,7 @@ cat > input_data.f <<EOI
   n_bc=1, bc_name='wall', bc_type='wall'
   g=9.81, cfl=0.9, tmax=2.0, n_output=1
   init='lake_at_rest', eta0=$ETA0
-  prefix='swe'
+  prefix='swe', flux='${FLUX:-two_wave}'
   /
 EOI
 mpirun ${MPIRUN_FLAGS} -np $NPROC ../../../../build/subfvswe > log.txt

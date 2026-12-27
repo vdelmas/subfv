@@ -1,6 +1,7 @@
 #!/bin/bash
-# Toro (2001) 1D Riemann tests 1-5 in the 2D code: subfvswe vs the exact solution.
-# usage: run.sh TEST(1..5) MESH(quad|tri) [TOL]
+# Toro (2001) 1D Riemann tests 1-5, plus 6-7 (bore over a 1e-4 / 1e-3 layer): subfvswe vs exact.
+# FLUX=two_wave (default) or hllc.
+# usage: run.sh TEST(1..7) MESH(quad|tri) [TOL]
 set -e
 T=$1; MESH=$2; TOL=${3:-1}
 NPROC=${NPROCS:-4}
@@ -11,6 +12,8 @@ case $T in
   3) P="20  1.0  0.0   0.0  0.0  4.0" ;;
   4) P="30  0.0  0.0   1.0  0.0  4.0" ;;
   5) P="25  0.1 -3.0   0.1  3.0  5.0" ;;
+  6) P="20  1.0  0.0   1e-4 0.0  4.0" ;;
+  7) P="20  1.0  0.0   1e-3 0.0  4.0" ;;
 esac
 set -- $P
 X0=$1; HL=$2; UL=$3; HR=$4; UR=$5; TMAX=$6
@@ -25,7 +28,7 @@ cat > input_data.f <<EOI
   n_bc=3, bc_name='left','right','wall', bc_type='transmissive','transmissive','wall'
   g=9.8, cfl=0.9, tmax=$TMAX, n_output=4
   init='riemann_x', x0=$X0, h_l=$HL, u_l=$UL, h_r=$HR, u_r=$UR
-  prefix='swe'
+  prefix='swe', flux='${FLUX:-two_wave}'
   /
 EOI
 mpirun ${MPIRUN_FLAGS} -np $NPROC ../../../../build/subfvswe > log.txt

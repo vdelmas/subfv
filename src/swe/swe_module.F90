@@ -1,11 +1,11 @@
-! Shallow-water fluxes (CuteFlow-like): HLLC with dry-bed wave speeds, in the
-! face frame (n, t); state per side = (h, u_n, u_t).
+! Shallow-water fluxes in the face frame (n, t), state per side = (h, u_n, u_t):
+! two_wave (HLL, subfveuler's positivity wave speeds) and CuteFlow's HLLC.
 module swe_module
   use precision_module
   implicit none
 
   private
-  public :: swe_g, swe_h_dry, swe_hllc, swe_velocity
+  public :: swe_g, swe_h_dry, swe_hllc, swe_two_wave, swe_velocity
 
   real(kind=DOUBLE) :: swe_g = 9.81_DOUBLE
   ! below this depth a cell is dry: zero velocity
@@ -45,6 +45,52 @@ contains
       sr = max(ur + cr, us + cs)
     end if
   end subroutine wave_speeds
+
+  ! two_wave: HLL with speeds from Lagrangian impedances (subfveuler, rho -> h,
+  ! p -> g h^2/2); -h du keeps h* = (lambda_l + lambda_r)/(sr - sl) > 0.
+  ! A dry side takes the exact dry-front speed (lambda/h undefined there).
+  ! Sound speed c = sqrt(g h), impedance lambda = h c (+ the positivity bounds).
+  pure subroutine swe_two_wave(hl, unl, utl, hr, unr, utr, f, sl, sr)
+    real(kind=DOUBLE), intent(in) :: hl, unl, utl, hr, unr, utr
+    real(kind=DOUBLE), dimension(3), intent(out) :: f
+    real(kind=DOUBLE), intent(out) :: sl, sr
+    real(kind=DOUBLE), dimension(3) :: ul, ur, fl, fr
+    real(kind=DOUBLE) :: cl, cr, pl, pr, lambda_l, lambda_r
+
+    f = 0.0_DOUBLE
+    sl = 0.0_DOUBLE
+    sr = 0.0_DOUBLE
+    if (hl <= swe_h_dry .and. hr <= swe_h_dry) return
+    cl = sqrt(swe_g*hl)
+    cr = sqrt(swe_g*hr)
+    pl = 0.5_DOUBLE*swe_g*hl**2
+    pr = 0.5_DOUBLE*swe_g*hr**2
+
+    if (hl > swe_h_dry) then
+      lambda_l = max(hl*cl, sqrt(hl*max(0.0_DOUBLE, pr - pl)), -hl*(unr - unl))
+      sl = unl - lambda_l/hl
+    else
+      sl = unr - 2.0_DOUBLE*cr
+    end if
+    if (hr > swe_h_dry) then
+      lambda_r = max(hr*cr, sqrt(hr*max(0.0_DOUBLE, pl - pr)), -hr*(unr - unl))
+      sr = unr + lambda_r/hr
+    else
+      sr = unl + 2.0_DOUBLE*cl
+    end if
+
+    ul = [hl, hl*unl, hl*utl]
+    ur = [hr, hr*unr, hr*utr]
+    fl = [hl*unl, hl*unl**2 + pl, hl*unl*utl]
+    fr = [hr*unr, hr*unr**2 + pr, hr*unr*utr]
+    if (sl >= 0.0_DOUBLE) then
+      f = fl
+    else if (sr <= 0.0_DOUBLE) then
+      f = fr
+    else
+      f = (sr*fl - sl*fr + sl*sr*(ur - ul))/(sr - sl)
+    end if
+  end subroutine swe_two_wave
 
   ! HLLC normal flux (mass, normal momentum, tangential momentum).
   pure function swe_hllc(hl, unl, utl, hr, unr, utr) result(f)

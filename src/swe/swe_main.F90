@@ -23,6 +23,8 @@ program swe_main
 
   ! namelist
   character(len=255) :: meshfile_path = '', meshfile = 'mesh.cgns', init = 'riemann_x', prefix = 'swe'
+  ! numerical flux: 'two_wave' (default) or 'hllc' (CuteFlow)
+  character(len=255) :: flux = 'two_wave'
   integer(kind=ENTIER) :: n_bc = 0, n_output = 1, n_iter_print = 1000
   character(len=255), dimension(MAX_BC) :: bc_name = '', bc_type = 'wall'
   real(kind=DOUBLE) :: g = 9.81_DOUBLE, h_dry = 1e-6_DOUBLE, cfl = 0.9_DOUBLE, tmax = 1.0_DOUBLE
@@ -32,7 +34,7 @@ program swe_main
   real(kind=DOUBLE) :: xc = 0.0_DOUBLE, yc = 0.0_DOUBLE, radius = 1.0_DOUBLE, eta0 = 1.0_DOUBLE
   namelist /INPUT_PARAM/ meshfile_path, meshfile, n_bc, bc_name, bc_type, g, h_dry, cfl, tmax, &
     manning, init, x0, h_l, u_l, v_l, h_r, u_r, v_r, xc, yc, radius, eta0, n_output, prefix, &
-    n_iter_print
+    n_iter_print, flux
 
   call MPI_INIT(mpi_ierr)
   call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
@@ -135,7 +137,7 @@ contains
     integer(kind=ENTIER) :: f, l, r, tag
     real(kind=DOUBLE), dimension(2) :: n, tg, vl, vr
     real(kind=DOUBLE), dimension(3) :: fl, fxy
-    real(kind=DOUBLE) :: hl, hr, zl, zr, zf, hls, hrs, unl, utl, unr, utr, len, lam
+    real(kind=DOUBLE) :: hl, hr, zl, zr, zf, hls, hrs, unl, utl, unr, utr, len, lam, sl, sr
     character(len=255) :: btype
 
     res = 0.0_DOUBLE
@@ -177,11 +179,20 @@ contains
       zf = max(zl, zr)
       hls = max(0.0_DOUBLE, hl + zl - zf)
       hrs = max(0.0_DOUBLE, hr + zr - zf)
-      fl = swe_hllc(hls, unl, utl, hrs, unr, utr)
+      select case (trim(flux))
+      case ('two_wave')
+        call swe_two_wave(hls, unl, utl, hrs, unr, utr, fl, sl, sr)
+        lam = max(abs(sl), abs(sr))
+      case ('hllc')
+        fl = swe_hllc(hls, unl, utl, hrs, unr, utr)
+        lam = max(abs(unl) + sqrt(swe_g*hl), abs(unr) + sqrt(swe_g*hr))
+      case default
+        if (me == 0) print *, "unknown flux: ", trim(flux)
+        error stop
+      end select
       fxy = [fl(1), fl(2)*n(1) + fl(3)*tg(1), fl(2)*n(2) + fl(3)*tg(2)]
       ! each side adds g/2 (h^2 - h*^2) n: well balanced for a lake at rest
       res(:, l) = res(:, l) - len*(fxy + [0.0_DOUBLE, 0.5_DOUBLE*swe_g*(hl**2 - hls**2)*n])
-      lam = max(abs(unl) + sqrt(swe_g*hl), abs(unr) + sqrt(swe_g*hr))
       slam(l) = slam(l) + len*lam
       if (r > 0) then
         res(:, r) = res(:, r) + len*(fxy + [0.0_DOUBLE, 0.5_DOUBLE*swe_g*(hr**2 - hrs**2)*n])
