@@ -2,6 +2,7 @@ module ns_euler_recon_module
   use precision_module
   use mesh_module
   use ns_euler_primitives_module
+  use mesh_geometry_module, only: elem_length
   implicit none
 
 contains
@@ -216,10 +217,13 @@ contains
     integer(kind=ENTIER), intent(in) :: id_elem
     real(kind=DOUBLE), dimension(3, 5), intent(inout) :: grad
 
-    real(kind=DOUBLE), parameter :: eps=1e-3_DOUBLE
+    ! eps scales with the local cell length (was a fixed 1e-3)
+    real(kind=DOUBLE) :: eps
 
     integer(kind=ENTIER) :: j, id_vert, var
     real(kind=DOUBLE), dimension(5) :: weight_sum
+
+    eps = elem_length(mesh, id_elem)**2
 
     !Non-linear combination with alpha=1
     grad(:, :) = 0.0_DOUBLE
@@ -248,10 +252,13 @@ contains
     integer(kind=ENTIER), intent(in) :: id_elem
     real(kind=DOUBLE), dimension(3, 5), intent(inout) :: grad
 
-    real(kind=DOUBLE), parameter :: eps=1e-3_DOUBLE
+    ! eps scales with the local cell length (was a fixed 1e-3)
+    real(kind=DOUBLE) :: eps
 
     integer(kind=ENTIER) :: j, id_vert, var
     real(kind=DOUBLE), dimension(5) :: weight_sum
+
+    eps = elem_length(mesh, id_elem)**2
 
     !Non-linear combination with alpha=1
     grad(:, :) = 0.0_DOUBLE
@@ -280,12 +287,15 @@ contains
     integer(kind=ENTIER), intent(in) :: id_elem
     real(kind=DOUBLE), dimension(3, 5), intent(inout) :: grad
 
-    real(kind=DOUBLE), parameter :: eps=1e-3_DOUBLE
+    ! eps scales with the local cell length (was a fixed 1e-3)
+    real(kind=DOUBLE) :: eps
 
     integer(kind=ENTIER) :: j, id_vert, var
     real(kind=DOUBLE), dimension(5) :: weight_sum
     real(kind=DOUBLE) :: central_weight_sum
     real(kind=DOUBLE), dimension(3, 5) :: central_grad
+
+    eps = elem_length(mesh, id_elem)**2
 
     !Non-linear combination with alpha=1
     grad(:, :) = 0.0_DOUBLE

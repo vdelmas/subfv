@@ -267,7 +267,7 @@ contains
   ! Gradients of w = (eta, u, v) on owned cells. Nodal gradient G = M^-1 sum l n (w_r - w_l),
   ! M = sum l n (x_r - x_l) over the interior faces between two wet cells around the node
   ! (eta is undefined in a dry cell; exact for linear w), zero on boundary nodes. Cell
-  ! gradient = sum vol_p G_p / (eps + |G_p|), normalised (subfveuler method 4). One factor
+  ! gradient = sum vol_p G_p / (eps + |G_p|), normalised (subfveuler method 4, eps = (|K|/|dK|)^2). One factor
   ! on all gradients keeps h, u, v at the face centres in their neighbourhood bounds relaxed
   ! by 1 % (h: of h_min/h_max, so h >= 0; u, v: of the range), and h_face >= h_cell / 2.
   ! First order (no gradient) where h varies by more than a factor 2 around the cell
@@ -278,7 +278,8 @@ contains
     real(kind=DOUBLE), dimension(:, :), intent(in) :: sol
     real(kind=DOUBLE), dimension(:), intent(in) :: zb, uc, vc
     real(kind=DOUBLE), dimension(:, :, :), intent(out) :: gnod, grad
-    real(kind=DOUBLE), parameter :: eps = 1e-3_DOUBLE, relax = 1e-2_DOUBLE
+    real(kind=DOUBLE), parameter :: relax = 1e-2_DOUBLE
+    real(kind=DOUBLE) :: eps
     integer(kind=ENTIER) :: i, j, k, m, v, f, l, r, e
     real(kind=DOUBLE), dimension(2, 2) :: mat
     real(kind=DOUBLE), dimension(2, 3) :: rhs
@@ -320,6 +321,8 @@ contains
     grad = 0.0_DOUBLE
     do i = 1, mesh%n_elems
       if (mesh%elem(i)%is_ghost) cycle
+      ! combination eps scales with the local cell length |K| / |dK|
+      eps = elem_length(mesh, i)**2
       wsum = 0.0_DOUBLE
       wmin = huge(1.0_DOUBLE)
       wmax = -huge(1.0_DOUBLE)

@@ -13,6 +13,7 @@ module mesh_geometry_module
   public :: project_sol
   public :: project_sol_box
   public :: mpi_project_sol_box
+  public :: elem_length
 
   ! Geometrie GCL-exacte sur faces gauches : normales de coin = dV/dx_p et
   ! volume en eventail depuis la moyenne des sommets. Voir test/lagrange_sedov_3d_hex.
@@ -499,6 +500,20 @@ contains
     if( .not. ok ) print*, "check_mesh_elem_subface_closed", &
       norm2(norm_tot)
   end function check_mesh_elem_subface_closed
+
+  ! Local cell length |K| / |dK| (volume over boundary area, area over perimeter in 2D):
+  ! the same formula in 2D and 3D, the length of the CFL bound.
+  pure real(kind=DOUBLE) function elem_length(mesh, i)
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: i
+    integer(kind=ENTIER) :: j
+    real(kind=DOUBLE) :: boundary
+    boundary = 0.0_DOUBLE
+    do j = 1, mesh%elem(i)%n_faces
+      boundary = boundary + mesh%face(mesh%elem(i)%face(j))%area
+    end do
+    elem_length = mesh%elem(i)%volume/boundary
+  end function elem_length
 
   subroutine check_mesh_2d_or_stop(mesh, use_sub_entities, me, num_procs)
     type(mesh_type), intent(in) :: mesh
