@@ -305,6 +305,7 @@ contains
   end subroutine write_sol_auto
 
   subroutine write_sol_vtu(mesh, sol, filename)
+    use mesh2d_geometry_module, only: mesh_is_2d
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -358,39 +359,48 @@ contains
       end if
     end do
     write(fn, *) "</DataArray>"
-    write(fn, *) "<DataArray type='UInt8' Name='types' format='ascii'>"
-    do i = 1, mesh%n_elems
-      if (.not. mesh%elem(i)%is_ghost) write(fn, *) 42 !Type for polyhedra
-    end do
-    write(fn, *) "</DataArray>"
-    write(fn, *) "<DataArray type='Int64' Name='faces' format='ascii'>"
-    do i = 1, mesh%n_elems
-      if (.not. mesh%elem(i)%is_ghost) then
-        write(fn, *) mesh%elem(i)%n_faces
-        do j = 1, mesh%elem(i)%n_faces
-          id_face = mesh%elem(i)%face(j)
-          allocate(local_id(mesh%face(id_face)%n_vert))
-          do k = 1, mesh%face(id_face)%n_vert
-            local_id(k) = id_vert_no_ghost(mesh%face(id_face)%vert(k))
+    ! native 2D mesh: polygons (7) from the cell vertex loop, no face lists
+    if (mesh_is_2d(mesh)) then
+      write(fn, *) "<DataArray type='UInt8' Name='types' format='ascii'>"
+      do i = 1, mesh%n_elems
+        if (.not. mesh%elem(i)%is_ghost) write(fn, *) 7
+      end do
+      write(fn, *) "</DataArray>"
+    else
+      write(fn, *) "<DataArray type='UInt8' Name='types' format='ascii'>"
+      do i = 1, mesh%n_elems
+        if (.not. mesh%elem(i)%is_ghost) write(fn, *) 42 !Type for polyhedra
+      end do
+      write(fn, *) "</DataArray>"
+      write(fn, *) "<DataArray type='Int64' Name='faces' format='ascii'>"
+      do i = 1, mesh%n_elems
+        if (.not. mesh%elem(i)%is_ghost) then
+          write(fn, *) mesh%elem(i)%n_faces
+          do j = 1, mesh%elem(i)%n_faces
+            id_face = mesh%elem(i)%face(j)
+            allocate(local_id(mesh%face(id_face)%n_vert))
+            do k = 1, mesh%face(id_face)%n_vert
+              local_id(k) = id_vert_no_ghost(mesh%face(id_face)%vert(k))
+            end do
+            write(fn, *) mesh%face(id_face)%n_vert, local_id - 1
+            deallocate(local_id)
           end do
-          write(fn, *) mesh%face(id_face)%n_vert, local_id - 1
-          deallocate(local_id)
-        end do
-      end if
-    end do
-    write(fn, *) "</DataArray>"
-    write(fn, *) "<DataArray type='Int64' Name='faceoffsets' format='ascii'>"
-    s = 0
-    do i = 1, mesh%n_elems
-      if (.not. mesh%elem(i)%is_ghost) then
-        do j = 1, mesh%elem(i)%n_faces
-          s = s + mesh%face(mesh%elem(i)%face(j))%n_vert + 1
-        end do
-        s = s + 1
-        write(fn, *) s
-      end if
-    end do
-    write(fn, *) "</DataArray>"
+        end if
+      end do
+      write(fn, *) "</DataArray>"
+      write(fn, *) "<DataArray type='Int64' Name='faceoffsets' format='ascii'>"
+      s = 0
+      do i = 1, mesh%n_elems
+        if (.not. mesh%elem(i)%is_ghost) then
+          do j = 1, mesh%elem(i)%n_faces
+            s = s + mesh%face(mesh%elem(i)%face(j))%n_vert + 1
+          end do
+          s = s + 1
+          write(fn, *) s
+        end if
+      end do
+      write(fn, *) "</DataArray>"
+    end if
     write(fn, *) "</Cells>"
 
     call compute_operators(mesh, sol, vorticity, vorticity_norm, divergence, divergence_norm)

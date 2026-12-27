@@ -473,12 +473,13 @@ contains
     write(fn, *) "</DataArray>"
 
     write(fn, *) "<DataArray type='UInt8' Name='types' format='ascii' &
-      &RangeMin='7' RangeMax='7'>"
+      &RangeMin='3' RangeMax='7'>"
 
     do i = 1, n_bdy_faces
       id_face = face_ids(i)
       if( .not. mesh%elem(mesh%face(id_face)%left_neigh)%is_ghost ) then
-        write(fn, *) 7 !Type for polygon
+        ! polygon (7), or line (3) for an edge of a native 2D mesh
+        write(fn, *) merge(3, 7, mesh%face(id_face)%n_vert == 2)
       end if
     end do
 
@@ -593,6 +594,7 @@ contains
 
   subroutine write_sol_vtu(mesh, filename, sol, delta_sol, grad, vp, h_p, mat_h_p)
     use mpi
+    use mesh2d_geometry_module, only: mesh_is_2d
     use, intrinsic :: ieee_arithmetic
     use ns_global_data_module
     use ns_euler_exact_sol_module, only: sol_isentropic_vortex
@@ -708,64 +710,74 @@ contains
 
     write(fn, *) "</DataArray>"
 
-    write(fn, *) "<DataArray type='UInt8' Name='types' format='ascii' &
-      &RangeMin='42' RangeMax='42'>"
+    ! native 2D mesh: polygons (7) from the cell vertex loop, no face lists
+    if (mesh_is_2d(mesh)) then
+      write(fn, *) "<DataArray type='UInt8' Name='types' format='ascii' &
+        &RangeMin='7' RangeMax='7'>"
+      do i=1, mesh%n_elems
+        if( .not. mesh%elem(i)%is_ghost ) write(fn, *) 7
+      end do
+      write(fn, *) "</DataArray>"
+    else
+      write(fn, *) "<DataArray type='UInt8' Name='types' format='ascii' &
+        &RangeMin='42' RangeMax='42'>"
 
-    do i=1, mesh%n_elems
-      if( .not. mesh%elem(i)%is_ghost ) then
-        write(fn, *) 42 !Type for polyhedra
-      end if
-    end do
+      do i=1, mesh%n_elems
+        if( .not. mesh%elem(i)%is_ghost ) then
+          write(fn, *) 42 !Type for polyhedra
+        end if
+      end do
 
-    write(fn, *) "</DataArray>"
-    write(fn, *) "<DataArray type='Int64' Name='faces' format='ascii' &
-      &RangeMin='0' RangeMax='", mesh%n_vert-1, "'>"
+      write(fn, *) "</DataArray>"
+      write(fn, *) "<DataArray type='Int64' Name='faces' format='ascii' &
+        &RangeMin='0' RangeMax='", mesh%n_vert-1, "'>"
 
-    do i=1, mesh%n_elems
-      if( .not. mesh%elem(i)%is_ghost ) then
-        write(fn, *) mesh%elem(i)%n_faces
-        do j=1, mesh%elem(i)%n_faces
-          id_face = mesh%elem(i)%face(j)
-          allocate(local_id_vert_no_ghost(mesh%face(id_face)%n_vert))
-          do k=1, mesh%face(id_face)%n_vert
-            local_id_vert_no_ghost(k) = id_vert_no_ghost(mesh%face(id_face)%vert(k))
+      do i=1, mesh%n_elems
+        if( .not. mesh%elem(i)%is_ghost ) then
+          write(fn, *) mesh%elem(i)%n_faces
+          do j=1, mesh%elem(i)%n_faces
+            id_face = mesh%elem(i)%face(j)
+            allocate(local_id_vert_no_ghost(mesh%face(id_face)%n_vert))
+            do k=1, mesh%face(id_face)%n_vert
+              local_id_vert_no_ghost(k) = id_vert_no_ghost(mesh%face(id_face)%vert(k))
+            end do
+            !write(fn, *) mesh%face(id_face)%n_vert, mesh%face(id_face)%vert(:) - 1
+            write(fn, *) mesh%face(id_face)%n_vert, local_id_vert_no_ghost - 1
+            deallocate(local_id_vert_no_ghost)
           end do
-          !write(fn, *) mesh%face(id_face)%n_vert, mesh%face(id_face)%vert(:) - 1
-          write(fn, *) mesh%face(id_face)%n_vert, local_id_vert_no_ghost - 1
-          deallocate(local_id_vert_no_ghost)
-        end do
-      end if
-    end do
+        end if
+      end do
 
-    write(fn, *) "</DataArray>"
+      write(fn, *) "</DataArray>"
 
-    s = 0
-    do i=1, mesh%n_elems
-      if( .not. mesh%elem(i)%is_ghost ) then
-        do j=1, mesh%elem(i)%n_faces
-          id_face = mesh%elem(i)%face(j)
-          s = s + mesh%face(id_face)%n_vert + 1
-        end do
-        s = s + 1
-      end if
-    end do
+      s = 0
+      do i=1, mesh%n_elems
+        if( .not. mesh%elem(i)%is_ghost ) then
+          do j=1, mesh%elem(i)%n_faces
+            id_face = mesh%elem(i)%face(j)
+            s = s + mesh%face(id_face)%n_vert + 1
+          end do
+          s = s + 1
+        end if
+      end do
 
-    write(fn, *) "<DataArray type='Int64' Name='faceoffsets' format='ascii' &
-      &RangeMin='", 0, "' RangeMax='", s, "'>"
+      write(fn, *) "<DataArray type='Int64' Name='faceoffsets' format='ascii' &
+        &RangeMin='", 0, "' RangeMax='", s, "'>"
 
-    s = 0
-    do i=1, mesh%n_elems
-      if( .not. mesh%elem(i)%is_ghost ) then
-        do j=1, mesh%elem(i)%n_faces
-          id_face = mesh%elem(i)%face(j)
-          s = s + mesh%face(id_face)%n_vert + 1
-        end do
-        s = s + 1
-        write(fn, *) s
-      end if
-    end do
+      s = 0
+      do i=1, mesh%n_elems
+        if( .not. mesh%elem(i)%is_ghost ) then
+          do j=1, mesh%elem(i)%n_faces
+            id_face = mesh%elem(i)%face(j)
+            s = s + mesh%face(id_face)%n_vert + 1
+          end do
+          s = s + 1
+          write(fn, *) s
+        end if
+      end do
 
-    write(fn, *) "</DataArray>"
+      write(fn, *) "</DataArray>"
+    end if
     write(fn, *) "</Cells>"
 
     !Point data
