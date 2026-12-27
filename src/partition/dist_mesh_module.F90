@@ -153,8 +153,17 @@ contains
       1, 3, 2, 0, 4, 5, 6, 0, 1, 2, 5, 4, 2, 3, 6, 5, 1, 4, 6, 3], [4, 5])
     integer(kind=ENTIER), dimension(4, 5), parameter :: pyr = reshape([ &
       1, 4, 3, 2, 1, 2, 5, 0, 2, 3, 5, 0, 3, 4, 5, 0, 1, 5, 4, 0], [4, 5])
+    ! 2D cells: faces are the edges, in the cell's own vertex order
+    integer(kind=ENTIER), dimension(4, 3), parameter :: tri = reshape([ &
+      1, 2, 0, 0, 2, 3, 0, 0, 3, 1, 0, 0], [4, 3])
+    integer(kind=ENTIER), dimension(4, 4), parameter :: qua = reshape([ &
+      1, 2, 0, 0, 2, 3, 0, 0, 3, 4, 0, 0, 4, 1, 0, 0], [4, 4])
 
     select case (kind)
+    case (2)
+      call fill(tri)
+    case (3)
+      call fill(qua)
     case (4)
       call fill(tet)
     case (5)
@@ -643,8 +652,8 @@ contains
         eptr(c + 1) = k
       end do
 
-      ! ncommonnodes = 3: two 3D cells are dual-graph neighbours when they
-      ! share a face (any face has >= 3 nodes), not merely an edge.
+      ! ncommonnodes = 3 (2 in 2D): two cells are dual-graph neighbours when they
+      ! share a face (>= 3 nodes, an edge in 2D), not merely an edge (a node in 2D).
       block
         use iso_c_binding, only: c_null_ptr, c_float, c_loc, c_ptr
         real(c_float), dimension(num_procs) :: tpwgts
@@ -711,7 +720,7 @@ contains
         !  if (fac > 1) wgt(1:nloc) = int(max(1_8, int(wgt(1:nloc), 8)/fac))
         !end block
         !pw = c_loc(wgt); wflag = 2
-        stat = parmetis_v3_partmeshkway(elmdist, eptr, eind, pw, wflag, 0, 1, 3, num_procs, &
+        stat = parmetis_v3_partmeshkway(elmdist, eptr, eind, pw, wflag, 0, 1, cf%cell_dim, num_procs, &
           tpwgts, ubvec, options, edgecut, part, MPI_COMM_WORLD)
       end block
       if (stat /= 1) call fatal("ParMETIS_V3_PartMeshKway failed")  ! METIS_OK = 1
@@ -1117,7 +1126,7 @@ contains
       end do
       do t = 1, n_pairs
         nv = fptr(t + 1) - fptr(t)
-        if (nv < 3) call fatal("CGNS: a BC element is not a polygon face")
+        if (nv < cf%cell_dim) call fatal("CGNS: a BC element is not a face of the cells")
         dest = block_owner(int(minval(fdat(fptr(t):fptr(t + 1) - 1)), ENTIER_D), num_procs, node_starts)
         scount(dest) = scount(dest) + 3 + nv
       end do

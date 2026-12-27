@@ -37,6 +37,7 @@ add_library(core STATIC
   src/mesh/mesh_reading_module.F90
   src/mesh/mesh_geometry_module.F90
   src/mesh/mesh_connectivity_module.F90
+  src/mesh2d/mesh2d_geometry_module.F90
   src/linear_algebra/sparse_csr_linear_module.F90
   src/linear_algebra/sparse_bcsr_linear_module.F90
   src/linear_algebra/sparse_linear_module.F90
@@ -276,6 +277,12 @@ target_link_libraries(subfveulerho     euler_ho)
 target_link_libraries(subfvahotest     arbitrary_high_order)
 target_link_libraries(subfvale         ale)
 target_link_libraries(subfvshockadapt  shock_adapt)
+
+# native 2D meshes (.cgns cell_dim = 2): read + partition + 2D geometry check
+if(SUBFV_ENABLE_CGNS)
+  add_executable(subfvmesh2dtest src/mesh2d/mesh2d_test_main.F90)
+  target_link_libraries(subfvmesh2dtest core)
+endif()
 
 install(TARGETS subfvns subfvshear subfvacoustic subfvlagrange subfvgreshoconv subfvrbf subfvale subfvshockadapt
   RUNTIME DESTINATION bin
