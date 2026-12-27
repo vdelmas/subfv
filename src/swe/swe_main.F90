@@ -25,7 +25,7 @@ program swe_main
   real(kind=DOUBLE), dimension(:, :, :), allocatable :: grad, gnod
   real(kind=DOUBLE), dimension(:), allocatable :: z_vert, zb, slam, uc, vc
   real(kind=DOUBLE), dimension(0:MAX_BC) :: qbc, len_bc
-  real(kind=DOUBLE) :: t, dt, t_out, vol0, t0, dt_min, u_max, h_min, t_loop, n_own
+  real(kind=DOUBLE) :: t, dt, t_out, vol0, t0, dt_min, u_max, h_min, t_loop, n_own, imbalance
 
   character(len=255) :: meshfile_path = '', meshfile = 'mesh.cgns', init = 'riemann_x', prefix = 'swe'
   integer(kind=ENTIER) :: n_bc = 0, n_output = 1, n_iter_print = 1000
@@ -35,8 +35,12 @@ program swe_main
   real(kind=DOUBLE) :: x0 = 0.0_DOUBLE, h_l = 1.0_DOUBLE, u_l = 0.0_DOUBLE, v_l = 0.0_DOUBLE
   real(kind=DOUBLE) :: h_r = 1.0_DOUBLE, u_r = 0.0_DOUBLE, v_r = 0.0_DOUBLE, eta0 = 1.0_DOUBLE
   logical :: second_order = .false.
+  ! steady state: stop once |net discharge through the open BCs| / inflow < steady_tol
+  ! (checked every n_iter_print steps; 0 = off)
+  real(kind=DOUBLE) :: steady_tol = 0.0_DOUBLE
   namelist /INPUT_PARAM/ meshfile_path, meshfile, n_bc, bc_name, bc_type, bc_val, g, cfl, tmax, &
-    manning, init, x0, h_l, u_l, v_l, h_r, u_r, v_r, eta0, n_output, prefix, n_iter_print, second_order
+    manning, init, x0, h_l, u_l, v_l, h_r, u_r, v_r, eta0, n_output, prefix, n_iter_print, second_order, &
+    steady_tol
 
   call MPI_INIT(mpi_ierr)
   call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
@@ -94,7 +98,14 @@ program swe_main
     end if
     t = t + dt
     iter = iter + 1
-    if (mod(iter, n_iter_print) == 0) call print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc)
+    if (mod(iter, n_iter_print) == 0) then
+      call print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc, imbalance)
+      if (imbalance < steady_tol) then
+        if (me == 0) print '(a,es10.3,a,es10.3)', " [swe] steady state: net/inflow discharge ", &
+          imbalance, " < steady_tol ", steady_tol
+        exit
+      end if
+    end if
     if (t >= real(i_out + 1, DOUBLE)*t_out*(1.0_DOUBLE - 1e-12_DOUBLE)) then
       i_out = i_out + 1
       call write_output(mesh, sol, zb, prefix, i_out)
@@ -102,7 +113,9 @@ program swe_main
   end do
 
   t_loop = MPI_WTIME() - t_loop
-  call print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc)
+  ! stopped before tmax (steady state): the final state is written too
+  if (t < tmax*(1.0_DOUBLE - 1e-12_DOUBLE)) call write_output(mesh, sol, zb, prefix, i_out + 1)
+  call print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc, imbalance)
   call MPI_ALLREDUCE(MPI_IN_PLACE, n_neg, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
   call MPI_ALLREDUCE(MPI_IN_PLACE, u_max, 1, MPI_DOUBLE_PRECISION, MPI_MAX, MPI_COMM_WORLD, mpi_ierr)
   call MPI_ALLREDUCE(MPI_IN_PLACE, h_min, 1, MPI_DOUBLE_PRECISION, MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
@@ -534,20 +547,34 @@ contains
     call MPI_ALLREDUCE(MPI_IN_PLACE, total_volume, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
   end function total_volume
 
-  ! Time, step and outgoing discharge of every non-wall BC (inflow negative).
-  subroutine print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc)
+  ! Time, step and outgoing discharge of every non-wall BC (inflow negative); imbalance =
+  ! |sum of these discharges| / inflow (huge without inflow), same value on every rank.
+  subroutine print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc_loc, imbalance)
     integer(kind=ENTIER), intent(in) :: me, iter, n_bc
     real(kind=DOUBLE), intent(in) :: t, dt
     character(len=*), dimension(:), intent(in) :: bc_name
     integer(kind=ENTIER), dimension(0:), intent(in) :: bck
-    real(kind=DOUBLE), dimension(0:), intent(inout) :: qbc
+    real(kind=DOUBLE), dimension(0:), intent(in) :: qbc_loc
+    real(kind=DOUBLE), intent(out) :: imbalance
     integer(kind=ENTIER) :: k, ierr
-    call MPI_ALLREDUCE(MPI_IN_PLACE, qbc, size(qbc), MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
+    real(kind=DOUBLE) :: qnet, qin
+    real(kind=DOUBLE), dimension(0:size(qbc_loc) - 1) :: qbc
+    call MPI_ALLREDUCE(qbc_loc, qbc, size(qbc), MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
+    qnet = 0.0_DOUBLE
+    qin = 0.0_DOUBLE
+    do k = 1, n_bc
+      if (bck(k) == BC_WALL) cycle
+      qnet = qnet + qbc(k)
+      qin = qin - min(qbc(k), 0.0_DOUBLE)
+    end do
+    imbalance = huge(1.0_DOUBLE)
+    if (qin > 0.0_DOUBLE) imbalance = abs(qnet)/qin
     if (me /= 0) return
     write (*, '(a,i8,a,es12.5,a,es10.3)', advance='no') " it ", iter, "  t ", t, "  dt ", dt
     do k = 1, n_bc
       if (bck(k) /= BC_WALL) write (*, '(a,a,a,es11.4)', advance='no') "  Q_", trim(bc_name(k)), " ", qbc(k)
     end do
+    if (qin > 0.0_DOUBLE) write (*, '(a,es10.3)', advance='no') "  |net|/in ", imbalance
     write (*, *)
   end subroutine print_status
 
