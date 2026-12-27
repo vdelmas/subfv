@@ -2,6 +2,8 @@
 ! First order FV, two_wave HLL (positivity, no wet/dry threshold), Audusse
 ! hydrostatic reconstruction, semi-implicit Manning; BCs: wall, transmissive,
 ! discharge (Q, m3/s, spread over the inlet edges by length), level (eta).
+! second_order: gradients of eta and (u, v) per cell from the nodal gradients
+! (subfveuler method 4 combination), grad h = grad eta (lake at rest kept), SSP-RK2.
 ! The procedures only use their arguments (and the BC_* constants): movable to a module.
 program swe_main
   use mpi
@@ -19,7 +21,8 @@ program swe_main
   type(mpi_send_recv_type) :: mpi_send_recv
   integer(kind=ENTIER) :: me, num_procs, mpi_ierr, funit, iter, i_out, n_neg, ne
   integer(kind=ENTIER), dimension(0:MAX_BC) :: bck
-  real(kind=DOUBLE), dimension(:, :), allocatable :: sol, res
+  real(kind=DOUBLE), dimension(:, :), allocatable :: sol, res, sol0
+  real(kind=DOUBLE), dimension(:, :, :), allocatable :: grad, gnod
   real(kind=DOUBLE), dimension(:), allocatable :: z_vert, zb, slam, uc, vc
   real(kind=DOUBLE), dimension(0:MAX_BC) :: qbc, len_bc
   real(kind=DOUBLE) :: t, dt, t_out, vol0, t0, dt_min, u_max, h_min, t_loop, n_own
@@ -31,8 +34,9 @@ program swe_main
   real(kind=DOUBLE) :: g = 9.81_DOUBLE, cfl = 0.9_DOUBLE, tmax = 1.0_DOUBLE, manning = 0.0_DOUBLE
   real(kind=DOUBLE) :: x0 = 0.0_DOUBLE, h_l = 1.0_DOUBLE, u_l = 0.0_DOUBLE, v_l = 0.0_DOUBLE
   real(kind=DOUBLE) :: h_r = 1.0_DOUBLE, u_r = 0.0_DOUBLE, v_r = 0.0_DOUBLE, eta0 = 1.0_DOUBLE
+  logical :: second_order = .false.
   namelist /INPUT_PARAM/ meshfile_path, meshfile, n_bc, bc_name, bc_type, bc_val, g, cfl, tmax, &
-    manning, init, x0, h_l, u_l, v_l, h_r, u_r, v_r, eta0, n_output, prefix, n_iter_print
+    manning, init, x0, h_l, u_l, v_l, h_r, u_r, v_r, eta0, n_output, prefix, n_iter_print, second_order
 
   call MPI_INIT(mpi_ierr)
   call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
@@ -44,14 +48,17 @@ program swe_main
 
   ! mesh, bathymetry from the node z, flattened 2D geometry
   call read_mesh_msh(mesh, meshfile_path, meshfile, n_bc, bc_name, me, num_procs, mpi_send_recv)
-  call build_mesh(mesh, num_procs, mpi_send_recv, .false., .false.)
+  ! sub-entities (dual areas) only needed by the second-order gradients
+  call build_mesh(mesh, num_procs, mpi_send_recv, second_order, .false.)
   if (.not. mesh_is_2d(mesh)) call fatal("subfvswe needs a native 2D mesh (CGNS cell_dim = 2)")
   call mesh2d_extract_bathy(mesh, z_vert, zb)
-  call compute_geometry_mesh(mesh, .false., .false., me, num_procs)
+  call compute_geometry_mesh(mesh, second_order, .false., me, num_procs)
   call setup_bc(mesh, n_bc, bc_type, len_bc, bck)
 
   ne = mesh%n_elems
-  allocate (sol(3, ne), res(3, ne), slam(ne), uc(ne), vc(ne))
+  allocate (sol(3, ne), res(3, ne), slam(ne), uc(ne), vc(ne), sol0(3, ne))
+  allocate (grad(2, 3, ne), gnod(2, 3, mesh%n_vert))
+  grad = 0.0_DOUBLE
   call init_sol(mesh, zb, init, x0, [h_l, u_l, v_l], [h_r, u_r, v_r], eta0, sol)
   call mpi_memory_exchange(mpi_send_recv, ne, 3_ENTIER, sol)
   vol0 = total_volume(mesh, sol)
@@ -69,12 +76,22 @@ program swe_main
   call MPI_ALLREDUCE(MPI_IN_PLACE, n_own, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
   t_loop = MPI_WTIME()
   do while (t < tmax*(1.0_DOUBLE - 1e-12_DOUBLE))
-    call compute_residual(mesh, sol, zb, g, bck, bc_val, len_bc, uc, vc, res, slam, qbc)
+    call stage_residual(mesh, mpi_send_recv, sol, zb, g, bck, bc_val, len_bc, second_order, &
+      uc, vc, gnod, grad, res, slam, qbc)
     dt = compute_dt(mesh, slam, cfl)
     dt_min = min(dt_min, dt)
     dt = min(dt, real(i_out + 1, DOUBLE)*t_out - t)
+    if (second_order) sol0 = sol
     call update(mesh, g, manning, dt, res, sol, n_neg, u_max, h_min)
     call mpi_memory_exchange(mpi_send_recv, ne, 3_ENTIER, sol)
+    if (second_order) then
+      ! SSP-RK2 (Heun): second stage with the same dt, then average with the start state
+      call stage_residual(mesh, mpi_send_recv, sol, zb, g, bck, bc_val, len_bc, second_order, &
+        uc, vc, gnod, grad, res, slam, qbc)
+      call update(mesh, g, manning, dt, res, sol, n_neg, u_max, h_min)
+      sol = 0.5_DOUBLE*(sol0 + sol)
+      call mpi_memory_exchange(mpi_send_recv, ne, 3_ENTIER, sol)
+    end if
     t = t + dt
     iter = iter + 1
     if (mod(iter, n_iter_print) == 0) call print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc)
@@ -102,6 +119,31 @@ program swe_main
   call MPI_FINALIZE(mpi_ierr)
 
 contains
+
+  ! Residual of the current state; at second order the gradients come first and are
+  ! exchanged (one ghost layer is not enough to compute them on ghost cells).
+  subroutine stage_residual(mesh, mpi_send_recv, sol, zb, g, bck, bc_val, len_bc, second_order, &
+      uc, vc, gnod, grad, res, slam, qbc)
+    type(mesh_type), intent(in) :: mesh
+    type(mpi_send_recv_type), intent(inout) :: mpi_send_recv
+    real(kind=DOUBLE), dimension(:, :), intent(in) :: sol
+    real(kind=DOUBLE), dimension(:), intent(in) :: zb, bc_val
+    real(kind=DOUBLE), intent(in) :: g
+    integer(kind=ENTIER), dimension(0:), intent(in) :: bck
+    real(kind=DOUBLE), dimension(0:), intent(in) :: len_bc
+    logical, intent(in) :: second_order
+    real(kind=DOUBLE), dimension(:), intent(inout) :: uc, vc
+    real(kind=DOUBLE), dimension(:, :, :), intent(inout) :: gnod, grad
+    real(kind=DOUBLE), dimension(:, :), intent(out) :: res
+    real(kind=DOUBLE), dimension(:), intent(out) :: slam
+    real(kind=DOUBLE), dimension(0:), intent(out) :: qbc
+    call cell_velocities(mesh, sol, uc, vc)
+    if (second_order) then
+      call compute_gradients(mesh, sol, zb, uc, vc, gnod, grad)
+      call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 6_ENTIER, grad)
+    end if
+    call compute_residual(mesh, sol, zb, g, bck, bc_val, len_bc, uc, vc, second_order, grad, res, slam, qbc)
+  end subroutine stage_residual
 
   subroutine fatal(msg)
     character(len=*), intent(in) :: msg
@@ -167,8 +209,10 @@ contains
     end do
   end subroutine init_sol
 
-  ! two_wave HLL (subfveuler, rho -> h, p -> g h^2/2, c = sqrt(g h)) in the face frame;
-  ! -h du keeps h* > 0, a dry side (h = 0) takes the exact dry-front speed.
+  ! two_wave HLL (subfveuler, rho -> h, p -> g h^2/2, c = sqrt(g h)) in the face frame:
+  ! lambda = max(h c, -h du), -h du keeps h* = (lambda_l + lambda_r)/(sr - sl) > 0. Euler's
+  ! sqrt(rho (p_other - p)+) bound protects the internal energy, absent here: dropped (it
+  ! blows up next to a near-dry face). A dry side (h = 0) takes the exact dry-front speed.
   pure subroutine two_wave(g, hl, unl, utl, hr, unr, utr, f, sl, sr)
     real(kind=DOUBLE), intent(in) :: g, hl, unl, utl, hr, unr, utr
     real(kind=DOUBLE), dimension(3), intent(out) :: f
@@ -182,14 +226,14 @@ contains
     cr = sqrt(g*hr)
     pl = 0.5_DOUBLE*g*hl**2
     pr = 0.5_DOUBLE*g*hr**2
-    ! lambda/h = max(c, sqrt((p_other - p)+/h), -du)
+    ! lambda/h = max(c, -du)
     if (hl > 0.0_DOUBLE) then
-      sl = unl - max(cl, sqrt(max(0.0_DOUBLE, pr - pl)/hl), unl - unr)
+      sl = unl - max(cl, unl - unr)
     else
       sl = unr - 2.0_DOUBLE*cr
     end if
     if (hr > 0.0_DOUBLE) then
-      sr = unr + max(cr, sqrt(max(0.0_DOUBLE, pl - pr)/hr), unl - unr)
+      sr = unr + max(cr, unl - unr)
     else
       sr = unl + 2.0_DOUBLE*cl
     end if
@@ -203,22 +247,12 @@ contains
     end if
   end subroutine two_wave
 
-  ! Face loop with Audusse reconstruction and boundary ghost states by BC kind;
-  ! uc, vc: work arrays (cell velocities); qbc = outgoing discharge per BC.
-  subroutine compute_residual(mesh, sol, zb, g, bck, bc_val, len_bc, uc, vc, res, slam, qbc)
+  ! Cell velocities, 0 in a dry cell (h = 0).
+  subroutine cell_velocities(mesh, sol, uc, vc)
     type(mesh_type), intent(in) :: mesh
     real(kind=DOUBLE), dimension(:, :), intent(in) :: sol
-    real(kind=DOUBLE), dimension(:), intent(in) :: zb, bc_val
-    real(kind=DOUBLE), intent(in) :: g
-    integer(kind=ENTIER), dimension(0:), intent(in) :: bck
-    real(kind=DOUBLE), dimension(0:), intent(in) :: len_bc
-    real(kind=DOUBLE), dimension(:), intent(inout) :: uc, vc
-    real(kind=DOUBLE), dimension(:, :), intent(out) :: res
-    real(kind=DOUBLE), dimension(:), intent(out) :: slam
-    real(kind=DOUBLE), dimension(0:), intent(out) :: qbc
-    integer(kind=ENTIER) :: f, l, r, k, tag
-    real(kind=DOUBLE), dimension(3) :: fh
-    real(kind=DOUBLE) :: hl, hr, zl, zr, zf, hls, hrs, unl, utl, unr, utr, sl, sr, q, hg, nx, ny
+    real(kind=DOUBLE), dimension(:), intent(out) :: uc, vc
+    integer(kind=ENTIER) :: k
     do k = 1, mesh%n_elems
       if (sol(1, k) > 0.0_DOUBLE) then
         uc(k) = sol(2, k)/sol(1, k)
@@ -228,6 +262,126 @@ contains
         vc(k) = 0.0_DOUBLE
       end if
     end do
+  end subroutine cell_velocities
+
+  ! Gradients of w = (eta, u, v) on owned cells. Nodal gradient G = M^-1 sum l n (w_r - w_l),
+  ! M = sum l n (x_r - x_l) over the interior faces between two wet cells around the node
+  ! (eta is undefined in a dry cell; exact for linear w), zero on boundary nodes. Cell
+  ! gradient = sum vol_p G_p / (eps + |G_p|), normalised (subfveuler method 4). One factor
+  ! on all gradients keeps h, u, v at the face centres in their neighbourhood bounds relaxed
+  ! by 1 % (h: of h_min/h_max, so h >= 0; u, v: of the range), and h_face >= h_cell / 2.
+  ! First order (no gradient) where h varies by more than a factor 2 around the cell
+  ! (h_min < h_max / 2): fronts and the vanishing water tail ahead of a dry front, where
+  ! hu/h drifts at second order (scale-free criterion, no depth threshold).
+  subroutine compute_gradients(mesh, sol, zb, uc, vc, gnod, grad)
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(:, :), intent(in) :: sol
+    real(kind=DOUBLE), dimension(:), intent(in) :: zb, uc, vc
+    real(kind=DOUBLE), dimension(:, :, :), intent(out) :: gnod, grad
+    real(kind=DOUBLE), parameter :: eps = 1e-3_DOUBLE, relax = 1e-2_DOUBLE
+    integer(kind=ENTIER) :: i, j, k, m, v, f, l, r, e
+    real(kind=DOUBLE), dimension(2, 2) :: mat
+    real(kind=DOUBLE), dimension(2, 3) :: rhs
+    real(kind=DOUBLE), dimension(3) :: dw, wsum
+    real(kind=DOUBLE), dimension(2) :: n, dx
+    real(kind=DOUBLE) :: det, wgt, omega
+    real(kind=DOUBLE), dimension(3) :: wmin, wmax, wc, dwf
+    real(kind=DOUBLE), dimension(2) :: rng
+
+    do v = 1, mesh%n_vert
+      gnod(:, :, v) = 0.0_DOUBLE
+      if (mesh%vert(v)%is_bound) cycle
+      mat = 0.0_DOUBLE
+      rhs = 0.0_DOUBLE
+      do j = 1, mesh%vert(v)%n_faces_neigh
+        f = mesh%vert(v)%face_neigh(j)
+        l = mesh%face(f)%left_neigh
+        r = mesh%face(f)%right_neigh
+        if (r <= 0) cycle
+        if (sol(1, l) <= 0.0_DOUBLE .or. sol(1, r) <= 0.0_DOUBLE) cycle
+        n = mesh%face(f)%area*mesh%face(f)%norm(1:2)
+        dx = mesh%elem(r)%coord(1:2) - mesh%elem(l)%coord(1:2)
+        dw = [sol(1, r) + zb(r) - sol(1, l) - zb(l), uc(r) - uc(l), vc(r) - vc(l)]
+        do k = 1, 2
+          mat(k, :) = mat(k, :) + n(k)*dx
+        end do
+        do m = 1, 3
+          rhs(:, m) = rhs(:, m) + n*dw(m)
+        end do
+      end do
+      det = mat(1, 1)*mat(2, 2) - mat(1, 2)*mat(2, 1)
+      if (det == 0.0_DOUBLE) cycle
+      do m = 1, 3
+        gnod(1, m, v) = (mat(2, 2)*rhs(1, m) - mat(1, 2)*rhs(2, m))/det
+        gnod(2, m, v) = (mat(1, 1)*rhs(2, m) - mat(2, 1)*rhs(1, m))/det
+      end do
+    end do
+
+    grad = 0.0_DOUBLE
+    do i = 1, mesh%n_elems
+      if (mesh%elem(i)%is_ghost) cycle
+      wsum = 0.0_DOUBLE
+      wmin = huge(1.0_DOUBLE)
+      wmax = -huge(1.0_DOUBLE)
+      do j = 1, mesh%elem(i)%n_vert
+        v = mesh%elem(i)%vert(j)
+        do m = 1, 3
+          wgt = mesh%vert(v)%volume/(eps + norm2(gnod(:, m, v)))
+          grad(:, m, i) = grad(:, m, i) + wgt*gnod(:, m, v)
+          wsum(m) = wsum(m) + wgt
+        end do
+        do k = 1, mesh%vert(v)%n_elems_neigh
+          e = mesh%vert(v)%elem_neigh(k)
+          wmin = min(wmin, [sol(1, e), uc(e), vc(e)])
+          wmax = max(wmax, [sol(1, e), uc(e), vc(e)])
+        end do
+      end do
+      do m = 1, 3
+        grad(:, m, i) = grad(:, m, i)/wsum(m)
+      end do
+      if (wmin(1) < 0.5_DOUBLE*wmax(1)) then
+        grad(:, :, i) = 0.0_DOUBLE
+        cycle
+      end if
+      wc = [sol(1, i), uc(i), vc(i)]
+      rng = wmax(2:3) - wmin(2:3)
+      wmin = [max((1.0_DOUBLE - relax)*wmin(1), 0.5_DOUBLE*wc(1)), wmin(2:3) - relax*rng]
+      wmax = [(1.0_DOUBLE + relax)*wmax(1), wmax(2:3) + relax*rng]
+      omega = 1.0_DOUBLE
+      do j = 1, mesh%elem(i)%n_faces
+        f = mesh%elem(i)%face(j)
+        dwf = matmul(mesh%face(f)%coord(1:2) - mesh%elem(i)%coord(1:2), grad(:, :, i))
+        do m = 1, 3
+          if (dwf(m) < 0.0_DOUBLE) then
+            omega = min(omega, max(0.0_DOUBLE, (wc(m) - wmin(m))/(-dwf(m))))
+          else if (dwf(m) > 0.0_DOUBLE) then
+            omega = min(omega, max(0.0_DOUBLE, (wmax(m) - wc(m))/dwf(m)))
+          end if
+        end do
+      end do
+      grad(:, :, i) = omega*grad(:, :, i)
+    end do
+  end subroutine compute_gradients
+
+  ! Face loop with Audusse reconstruction and boundary ghost states by BC kind; at second
+  ! order, h and (u, v) are reconstructed at the face centre (grad h = grad eta), the
+  ! velocity conservatively: u_f = u_c + (h_c/h_f) grad u . dx, so h_f u_f = (hu)_c +
+  ! grad(hu) . dx is linear and the face states average back to the cell momentum.
+  subroutine compute_residual(mesh, sol, zb, g, bck, bc_val, len_bc, uc, vc, second_order, grad, res, slam, qbc)
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(:, :), intent(in) :: sol
+    real(kind=DOUBLE), dimension(:), intent(in) :: zb, bc_val, uc, vc
+    real(kind=DOUBLE), intent(in) :: g
+    integer(kind=ENTIER), dimension(0:), intent(in) :: bck
+    real(kind=DOUBLE), dimension(0:), intent(in) :: len_bc
+    logical, intent(in) :: second_order
+    real(kind=DOUBLE), dimension(:, :, :), intent(in) :: grad
+    real(kind=DOUBLE), dimension(:, :), intent(out) :: res
+    real(kind=DOUBLE), dimension(:), intent(out) :: slam
+    real(kind=DOUBLE), dimension(0:), intent(out) :: qbc
+    integer(kind=ENTIER) :: f, l, r, tag
+    real(kind=DOUBLE), dimension(3) :: fh, wl, wr
+    real(kind=DOUBLE) :: hl, hr, zl, zr, zf, hls, hrs, unl, utl, unr, utr, sl, sr, q, hg, nx, ny
 
     res = 0.0_DOUBLE
     slam = 0.0_DOUBLE
@@ -237,14 +391,18 @@ contains
       r = mesh%face(f)%right_neigh
       nx = mesh%face(f)%norm(1)
       ny = mesh%face(f)%norm(2)
-      hl = sol(1, l)
-      unl = uc(l)*nx + vc(l)*ny
-      utl = vc(l)*nx - uc(l)*ny
+      wl = reconstruct(sol(1, l), uc(l), vc(l), mesh%face(f)%coord(1:2) - mesh%elem(l)%coord(1:2), &
+        grad(:, :, l), second_order)
+      hl = wl(1)
+      unl = wl(2)*nx + wl(3)*ny
+      utl = wl(3)*nx - wl(2)*ny
       zl = zb(l)
       if (r > 0) then
-        hr = sol(1, r)
-        unr = uc(r)*nx + vc(r)*ny
-        utr = vc(r)*nx - uc(r)*ny
+        wr = reconstruct(sol(1, r), uc(r), vc(r), mesh%face(f)%coord(1:2) - mesh%elem(r)%coord(1:2), &
+          grad(:, :, r), second_order)
+        hr = wr(1)
+        unr = wr(2)*nx + wr(3)*ny
+        utr = wr(3)*nx - wr(2)*ny
         zr = zb(r)
       else
         tag = -r
@@ -276,6 +434,20 @@ contains
         res, slam, qbc)
     end do
   end subroutine compute_residual
+
+  ! (h, u, v) at a face from the cell value, its gradients (eta, u, v) and dx = x_f - x_c.
+  pure function reconstruct(h, u, v, dx, grad, second_order) result(w)
+    real(kind=DOUBLE), intent(in) :: h, u, v
+    real(kind=DOUBLE), dimension(2), intent(in) :: dx
+    real(kind=DOUBLE), dimension(2, 3), intent(in) :: grad
+    logical, intent(in) :: second_order
+    real(kind=DOUBLE), dimension(3) :: w, dw
+    w = [h, u, v]
+    if (.not. second_order) return
+    dw = matmul(dx, grad)
+    w(1) = h + dw(1)
+    if (w(1) > 0.0_DOUBLE) w(2:3) = [u, v] + h/w(1)*dw(2:3)
+  end function reconstruct
 
   ! Adds the face flux (n, t frame) to its cells; each side adds g/2 (h^2 - h*^2) n,
   ! which makes the scheme well balanced for a lake at rest.

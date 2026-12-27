@@ -11,6 +11,12 @@ if(SUBFV_ENABLE_CGNS)
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
       set_tests_properties(swe_toro_${T}_${MESH} PROPERTIES LABELS "quick_test;swe"
         PASS_REGULAR_EXPRESSION "PASSED")
+      # second order (SSP-RK2, CFL 0.45), same tolerance
+      add_test(NAME swe_toro_${T}_${MESH}_o2
+        COMMAND bash run.sh ${T} ${MESH} ${TOL}
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(swe_toro_${T}_${MESH}_o2 PROPERTIES LABELS "quick_test;swe"
+        PASS_REGULAR_EXPRESSION "PASSED" ENVIRONMENT "O2=1")
     endforeach()
   endforeach()
 endif()

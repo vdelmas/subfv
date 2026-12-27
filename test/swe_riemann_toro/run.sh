@@ -17,6 +17,8 @@ esac
 set -- $P
 X0=$1; HL=$2; UL=$3; HR=$4; UR=$5; TMAX=$6
 OUT=outputs/test${T}_$MESH
+# O2=1: second order (SSP-RK2, CFL 0.45)
+if [ "${O2:-0}" = 1 ]; then SO=.true.; CFL=0.45; OUT=${OUT}_o2; else SO=.false.; CFL=0.9; fi
 mkdir -p $OUT && cd $OUT
 rm -f swe_final_*.dat *swe_*.vtu swe_*.pvtu
 Q=$([ "$MESH" = quad ] && echo 1 || echo 0)
@@ -25,9 +27,9 @@ cat > input_data.f <<EOI
 &INPUT_PARAM
   meshfile='channel.cgns'
   n_bc=3, bc_name='left','right','wall', bc_type='transmissive','transmissive','wall'
-  g=9.8, cfl=0.9, tmax=$TMAX, n_output=4
+  g=9.8, tmax=$TMAX, n_output=4
   init='riemann_x', x0=$X0, h_l=$HL, u_l=$UL, h_r=$HR, u_r=$UR
-  prefix='swe'
+  prefix='swe', second_order=$SO, cfl=$CFL
   /
 EOI
 mpirun ${MPIRUN_FLAGS} -np $NPROC ../../../../build/subfvswe > log.txt

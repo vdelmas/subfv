@@ -5,6 +5,8 @@ set -e
 ETA0=$1
 NPROC=${NPROCS:-4}
 OUT=outputs/eta$ETA0
+# O2=1: second order (SSP-RK2, CFL 0.45)
+if [ "${O2:-0}" = 1 ]; then SO=.true.; CFL=0.45; OUT=${OUT}_o2; else SO=.false.; CFL=0.9; fi
 mkdir -p $OUT && cd $OUT
 rm -f swe_final_*.dat *swe_*.vtu swe_*.pvtu
 gmsh -2 ../../basin.geo -format cgns -o basin.cgns > gmsh.log
@@ -12,9 +14,9 @@ cat > input_data.f <<EOI
 &INPUT_PARAM
   meshfile='basin.cgns'
   n_bc=1, bc_name='wall', bc_type='wall'
-  g=9.81, cfl=0.9, tmax=2.0, n_output=1
+  g=9.81, tmax=2.0, n_output=1
   init='lake_at_rest', eta0=$ETA0
-  prefix='swe'
+  prefix='swe', second_order=$SO, cfl=$CFL
   /
 EOI
 mpirun ${MPIRUN_FLAGS} -np $NPROC ../../../../build/subfvswe > log.txt
