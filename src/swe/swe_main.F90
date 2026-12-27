@@ -1,7 +1,7 @@
 ! subfvswe: 2D shallow water on native 2D CGNS meshes (bathymetry = node z).
 ! First order FV, two_wave HLL (positivity, no wet/dry threshold), Audusse
 ! hydrostatic reconstruction, semi-implicit Manning; BCs: wall, transmissive,
-! discharge (Q, m3/s), level (eta).
+! discharge (Q, m3/s, spread over the inlet edges by length), level (eta).
 program swe_main
   use mpi
   use precision_module
@@ -18,11 +18,10 @@ program swe_main
   type(mesh_type) :: mesh
   type(mpi_send_recv_type) :: mpi_send_recv
   integer(kind=ENTIER) :: me, num_procs, mpi_ierr, funit, i, iter, i_out, n_neg, ne, nf
-  integer(kind=ENTIER), dimension(:), allocatable :: fl, fr
   integer(kind=ENTIER), dimension(0:MAX_BC) :: bck
   real(kind=DOUBLE), dimension(:, :), allocatable :: sol, res
-  real(kind=DOUBLE), dimension(:), allocatable :: z_vert, zb, area, slam, nx, ny, flen, uc, vc
-  real(kind=DOUBLE), dimension(0:MAX_BC) :: qbc, sec, len_bc
+  real(kind=DOUBLE), dimension(:), allocatable :: z_vert, zb, slam, uc, vc
+  real(kind=DOUBLE), dimension(0:MAX_BC) :: qbc, len_bc
   real(kind=DOUBLE) :: t, dt, t_out, vol0, t0, dt_min, u_max, h_min, t_loop, n_own
 
   character(len=255) :: meshfile_path = '', meshfile = 'mesh.cgns', init = 'riemann_x', prefix = 'swe'
@@ -49,7 +48,7 @@ program swe_main
   if (.not. mesh_is_2d(mesh)) call fatal("subfvswe needs a native 2D mesh (CGNS cell_dim = 2)")
   call mesh2d_extract_bathy(mesh, z_vert, zb)
   call compute_geometry_mesh(mesh, .false., .false., me, num_procs)
-  call flatten_mesh()
+  call setup_bc()
 
   allocate (sol(3, ne), res(3, ne), slam(ne), uc(ne), vc(ne))
   call init_sol()
@@ -72,7 +71,7 @@ program swe_main
     call compute_residual()
     dt = huge(1.0_DOUBLE)
     do i = 1, ne
-      if (slam(i) > 0.0_DOUBLE .and. .not. mesh%elem(i)%is_ghost) dt = min(dt, area(i)/slam(i))
+      if (slam(i) > 0.0_DOUBLE .and. .not. mesh%elem(i)%is_ghost) dt = min(dt, mesh%elem(i)%volume/slam(i))
     end do
     dt = cfl*dt
     call MPI_ALLREDUCE(MPI_IN_PLACE, dt, 1, MPI_DOUBLE_PRECISION, MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
@@ -114,24 +113,15 @@ contains
     call MPI_ABORT(MPI_COMM_WORLD, 1, mpi_ierr)
   end subroutine fatal
 
-  ! Flat geometry arrays for the time loop, BC kinds from the namelist strings.
-  subroutine flatten_mesh()
-    integer(kind=ENTIER) :: f, k, tag
+  ! BC kinds from the namelist strings (Euler style), length of every BC.
+  subroutine setup_bc()
+    integer(kind=ENTIER) :: f, k
     ne = mesh%n_elems
     nf = mesh%n_faces
-    allocate (fl(nf), fr(nf), nx(nf), ny(nf), flen(nf), area(ne))
-    do k = 1, ne
-      area(k) = mesh%elem(k)%volume
-    end do
     len_bc = 0.0_DOUBLE
     do f = 1, nf
-      fl(f) = mesh%face(f)%left_neigh
-      fr(f) = mesh%face(f)%right_neigh
-      nx(f) = mesh%face(f)%norm(1)
-      ny(f) = mesh%face(f)%norm(2)
-      flen(f) = mesh%face(f)%area
-      tag = -fr(f)
-      if (fr(f) <= 0 .and. .not. mesh%elem(fl(f))%is_ghost) len_bc(tag) = len_bc(tag) + flen(f)
+      if (mesh%face(f)%right_neigh <= 0 .and. .not. mesh%elem(mesh%face(f)%left_neigh)%is_ghost) &
+        len_bc(-mesh%face(f)%right_neigh) = len_bc(-mesh%face(f)%right_neigh) + mesh%face(f)%area
     end do
     call MPI_ALLREDUCE(MPI_IN_PLACE, len_bc, MAX_BC + 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
     bck = BC_WALL
@@ -149,7 +139,7 @@ contains
         call fatal("unknown bc_type '"//trim(bc_type(k))//"'")
       end select
     end do
-  end subroutine flatten_mesh
+  end subroutine setup_bc
 
   subroutine init_sol()
     integer(kind=ENTIER) :: k
@@ -206,11 +196,11 @@ contains
   end subroutine two_wave
 
   ! Face loop with Audusse reconstruction; boundary ghost states by BC kind;
-  ! qbc = outgoing discharge per BC, sec = wetted section of discharge inlets.
+  ! qbc = outgoing discharge per BC.
   subroutine compute_residual()
     integer(kind=ENTIER) :: f, l, r, k, tag
     real(kind=DOUBLE), dimension(3) :: fh
-    real(kind=DOUBLE) :: hl, hr, zl, zr, zf, hls, hrs, unl, utl, unr, utr, sl, sr, lam, cl, cr, hc
+    real(kind=DOUBLE) :: hl, hr, zl, zr, zf, hls, hrs, unl, utl, unr, utr, sl, sr, q, hg
     do k = 1, ne
       if (sol(1, k) > 0.0_DOUBLE) then
         uc(k) = sol(2, k)/sol(1, k)
@@ -220,30 +210,21 @@ contains
         vc(k) = 0.0_DOUBLE
       end if
     end do
-    ! wetted section of each discharge inlet (CuteFlow: inflow velocity = Q / sum(L h))
-    sec = 0.0_DOUBLE
-    do f = 1, nf
-      if (fr(f) <= 0) then
-        if (bck(-fr(f)) == BC_DISCHARGE .and. .not. mesh%elem(fl(f))%is_ghost) &
-          sec(-fr(f)) = sec(-fr(f)) + flen(f)*sol(1, fl(f))
-      end if
-    end do
-    call MPI_ALLREDUCE(MPI_IN_PLACE, sec, MAX_BC + 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
 
     res = 0.0_DOUBLE
     slam = 0.0_DOUBLE
     qbc = 0.0_DOUBLE
     do f = 1, nf
-      l = fl(f)
-      r = fr(f)
+      l = mesh%face(f)%left_neigh
+      r = mesh%face(f)%right_neigh
       hl = sol(1, l)
-      unl = uc(l)*nx(f) + vc(l)*ny(f)
-      utl = vc(l)*nx(f) - uc(l)*ny(f)
+      unl = uc(l)*mesh%face(f)%norm(1) + vc(l)*mesh%face(f)%norm(2)
+      utl = vc(l)*mesh%face(f)%norm(1) - uc(l)*mesh%face(f)%norm(2)
       zl = zb(l)
       if (r > 0) then
         hr = sol(1, r)
-        unr = uc(r)*nx(f) + vc(r)*ny(f)
-        utr = vc(r)*nx(f) - uc(r)*ny(f)
+        unr = uc(r)*mesh%face(f)%norm(1) + vc(r)*mesh%face(f)%norm(2)
+        utr = vc(r)*mesh%face(f)%norm(1) - uc(r)*mesh%face(f)%norm(2)
         zr = zb(r)
       else
         tag = -r
@@ -255,15 +236,13 @@ contains
         case (BC_WALL)
           unr = -unl
         case (BC_DISCHARGE)
-          utr = 0.0_DOUBLE
-          if (sec(tag) > 0.0_DOUBLE) then
-            unr = -bc_val(tag)/sec(tag)
-          else
-            ! dry inlet: critical depth of the imposed unit discharge
-            hc = (bc_val(tag)**2/(g*len_bc(tag)**2))**(1.0_DOUBLE/3.0_DOUBLE)
-            hr = hc
-            unr = -sqrt(g*hc)
-          end if
+          ! imposed flux, unit discharge q = Q / L_inlet on every edge, wet or dry;
+          ! depth at least critical (q^2/g)^(1/3), so the inflow speed stays bounded
+          q = bc_val(tag)/len_bc(tag)
+          hg = max(hl, (q**2/g)**(1.0_DOUBLE/3.0_DOUBLE))
+          fh = [-q, q**2/hg + 0.5_DOUBLE*g*hg**2, 0.0_DOUBLE]
+          call add_face(f, l, r, fh, hl, hl, hl, hl, mesh%face(f)%area*(q/hg + sqrt(g*hg)))
+          cycle
         case (BC_LEVEL)
           hr = max(0.0_DOUBLE, bc_val(tag) - zl)
         end select
@@ -272,24 +251,30 @@ contains
       hls = max(0.0_DOUBLE, hl + zl - zf)
       hrs = max(0.0_DOUBLE, hr + zr - zf)
       call two_wave(hls, unl, utl, hrs, unr, utr, fh, sl, sr)
-      lam = flen(f)*max(abs(sl), abs(sr))
-      ! each side adds g/2 (h^2 - h*^2) n: well balanced for a lake at rest
-      cl = 0.5_DOUBLE*g*(hl**2 - hls**2)
-      res(1, l) = res(1, l) - flen(f)*fh(1)
-      res(2, l) = res(2, l) - flen(f)*(fh(2)*nx(f) - fh(3)*ny(f) + cl*nx(f))
-      res(3, l) = res(3, l) - flen(f)*(fh(2)*ny(f) + fh(3)*nx(f) + cl*ny(f))
-      slam(l) = slam(l) + lam
-      if (r > 0) then
-        cr = 0.5_DOUBLE*g*(hr**2 - hrs**2)
-        res(1, r) = res(1, r) + flen(f)*fh(1)
-        res(2, r) = res(2, r) + flen(f)*(fh(2)*nx(f) - fh(3)*ny(f) + cr*nx(f))
-        res(3, r) = res(3, r) + flen(f)*(fh(2)*ny(f) + fh(3)*nx(f) + cr*ny(f))
-        slam(r) = slam(r) + lam
-      else if (.not. mesh%elem(l)%is_ghost) then
-        qbc(-r) = qbc(-r) + flen(f)*fh(1)
-      end if
+      call add_face(f, l, r, fh, hl, hls, hr, hrs, mesh%face(f)%area*max(abs(sl), abs(sr)))
     end do
   end subroutine compute_residual
+
+  ! Adds the face flux (n, t frame) to its cells; each side adds g/2 (h^2 - h*^2) n,
+  ! which makes the scheme well balanced for a lake at rest.
+  subroutine add_face(f, l, r, fh, hl, hls, hr, hrs, lam)
+    integer(kind=ENTIER), intent(in) :: f, l, r
+    real(kind=DOUBLE), dimension(3), intent(in) :: fh
+    real(kind=DOUBLE), intent(in) :: hl, hls, hr, hrs, lam
+    real(kind=DOUBLE) :: fx, fy, c
+    fx = fh(2)*mesh%face(f)%norm(1) - fh(3)*mesh%face(f)%norm(2)
+    fy = fh(2)*mesh%face(f)%norm(2) + fh(3)*mesh%face(f)%norm(1)
+    c = 0.5_DOUBLE*g*(hl**2 - hls**2)
+    res(:, l) = res(:, l) - mesh%face(f)%area*[fh(1), fx + c*mesh%face(f)%norm(1), fy + c*mesh%face(f)%norm(2)]
+    slam(l) = slam(l) + lam
+    if (r > 0) then
+      c = 0.5_DOUBLE*g*(hr**2 - hrs**2)
+      res(:, r) = res(:, r) + mesh%face(f)%area*[fh(1), fx + c*mesh%face(f)%norm(1), fy + c*mesh%face(f)%norm(2)]
+      slam(r) = slam(r) + lam
+    else if (.not. mesh%elem(l)%is_ghost) then
+      qbc(-r) = qbc(-r) + mesh%face(f)%area*fh(1)
+    end if
+  end subroutine add_face
 
   ! Explicit Euler on owned cells, Manning friction implicit in the discharge.
   subroutine update(dtl)
@@ -298,7 +283,7 @@ contains
     real(kind=DOUBLE) :: h, speed
     do k = 1, ne
       if (mesh%elem(k)%is_ghost) cycle
-      sol(:, k) = sol(:, k) + dtl/area(k)*res(:, k)
+      sol(:, k) = sol(:, k) + dtl/mesh%elem(k)%volume*res(:, k)
       h = sol(1, k)
       if (h > 0.0_DOUBLE) then
         speed = sqrt(sol(2, k)**2 + sol(3, k)**2)/h
@@ -317,7 +302,7 @@ contains
     integer(kind=ENTIER) :: k
     total_volume = 0.0_DOUBLE
     do k = 1, ne
-      if (.not. mesh%elem(k)%is_ghost) total_volume = total_volume + sol(1, k)*area(k)
+      if (.not. mesh%elem(k)%is_ghost) total_volume = total_volume + sol(1, k)*mesh%elem(k)%volume
     end do
     call MPI_ALLREDUCE(MPI_IN_PLACE, total_volume, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
   end function total_volume
