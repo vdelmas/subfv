@@ -23,9 +23,9 @@ program swe_main
   integer(kind=ENTIER), dimension(0:MAX_BC) :: bck
   real(kind=DOUBLE), dimension(:, :), allocatable :: sol, res, sol0
   real(kind=DOUBLE), dimension(:, :, :), allocatable :: grad, gnod
-  real(kind=DOUBLE), dimension(:), allocatable :: z_vert, zb, slam, uc, vc
+  real(kind=DOUBLE), dimension(:), allocatable :: z_vert, zb, slam, uc, vc, dtc
   real(kind=DOUBLE), dimension(0:MAX_BC) :: qbc, len_bc
-  real(kind=DOUBLE) :: t, dt, t_out, vol0, t0, dt_min, u_max, h_min, t_loop, n_own
+  real(kind=DOUBLE) :: t, dt, dt_clip, t_out, vol0, t0, dt_min, u_max, h_min, t_loop, n_own
   real(kind=DOUBLE), dimension(2) :: rnorm, rmax
 
   character(len=255) :: meshfile_path = '', meshfile = 'mesh.cgns', init = 'riemann_x', prefix = 'swe'
@@ -36,12 +36,14 @@ program swe_main
   real(kind=DOUBLE) :: x0 = 0.0_DOUBLE, h_l = 1.0_DOUBLE, u_l = 0.0_DOUBLE, v_l = 0.0_DOUBLE
   real(kind=DOUBLE) :: h_r = 1.0_DOUBLE, u_r = 0.0_DOUBLE, v_r = 0.0_DOUBLE, eta0 = 1.0_DOUBLE
   logical :: second_order = .false.
+  ! local_dt: every cell advances with its own CFL step (steady state only); t follows the smallest step
+  logical :: local_dt = .false.
   ! residual.dat written every n_iter_residual steps (as subfvns); steady state: stop once the L2 norms
   ! of dh/dt and |d(hu,hv)/dt| over a full step are below steady_tol times their maximum (0 = off)
   real(kind=DOUBLE) :: steady_tol = 0.0_DOUBLE
   namelist /INPUT_PARAM/ meshfile_path, meshfile, n_bc, bc_name, bc_type, bc_val, g, cfl, tmax, &
     manning, init, x0, h_l, u_l, v_l, h_r, u_r, v_r, eta0, n_output, prefix, n_iter_print, second_order, &
-    steady_tol, n_iter_residual
+    steady_tol, n_iter_residual, local_dt
 
   call MPI_INIT(mpi_ierr)
   call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
@@ -61,7 +63,7 @@ program swe_main
   call setup_bc(mesh, n_bc, bc_type, len_bc, bck)
 
   ne = mesh%n_elems
-  allocate (sol(3, ne), res(3, ne), slam(ne), uc(ne), vc(ne), sol0(3, ne))
+  allocate (sol(3, ne), res(3, ne), slam(ne), uc(ne), vc(ne), sol0(3, ne), dtc(ne))
   allocate (grad(2, 3, ne), gnod(2, 3, mesh%n_vert))
   grad = 0.0_DOUBLE
   call init_sol(mesh, zb, init, x0, [h_l, u_l, v_l], [h_r, u_r, v_r], eta0, sol)
@@ -86,17 +88,24 @@ program swe_main
   do while (t < tmax*(1.0_DOUBLE - 1e-12_DOUBLE))
     call stage_residual(mesh, mpi_send_recv, sol, zb, g, bck, bc_val, len_bc, second_order, &
       uc, vc, gnod, grad, res, slam, qbc)
-    dt = compute_dt(mesh, slam, cfl)
+    call compute_dt(mesh, slam, cfl, local_dt, dt, dtc)
     dt_min = min(dt_min, dt)
-    dt = min(dt, real(i_out + 1, DOUBLE)*t_out - t)
+    ! clip to the next output time; local steps scale with the global one
+    dt_clip = min(dt, real(i_out + 1, DOUBLE)*t_out - t)
+    if (local_dt) then
+      dtc = dtc*(dt_clip/dt)
+    else
+      dtc = dt_clip
+    end if
+    dt = dt_clip
     sol0 = sol
-    call update(mesh, g, manning, dt, res, sol, n_neg, u_max, h_min)
+    call update(mesh, g, manning, dtc, res, sol, n_neg, u_max, h_min)
     call mpi_memory_exchange(mpi_send_recv, ne, 3_ENTIER, sol)
     if (second_order) then
       ! SSP-RK2 (Heun): second stage with the same dt, then average with the start state
       call stage_residual(mesh, mpi_send_recv, sol, zb, g, bck, bc_val, len_bc, second_order, &
         uc, vc, gnod, grad, res, slam, qbc)
-      call update(mesh, g, manning, dt, res, sol, n_neg, u_max, h_min)
+      call update(mesh, g, manning, dtc, res, sol, n_neg, u_max, h_min)
       sol = 0.5_DOUBLE*(sol0 + sol)
       call mpi_memory_exchange(mpi_send_recv, ne, 3_ENTIER, sol)
     end if
@@ -105,7 +114,7 @@ program swe_main
     if (mod(iter, n_iter_print) == 0) &
       call print_status(me, iter, t, dt, n_bc, bc_name, bck, qbc, rnorm/max(rmax, tiny(1.0_DOUBLE)))
     if (mod(iter, n_iter_residual) == 0) then
-      rnorm = step_norms(mesh, sol, sol0, dt)
+      rnorm = step_norms(mesh, sol, sol0, dtc)
       rmax = max(rmax, rnorm)
       call write_residual(me, fn_res, iter, t, MPI_WTIME() - t_loop, rnorm, rmax, n_bc, bck, qbc)
       if (maxval(rnorm/max(rmax, tiny(1.0_DOUBLE))) < steady_tol) then
@@ -503,10 +512,14 @@ contains
   end subroutine add_face
 
   ! Global CFL step: cfl * min over owned cells of area / sum(l |s|).
-  real(kind=DOUBLE) function compute_dt(mesh, slam, cfl) result(dt)
+  ! Global CFL step dt; dtc = each cell's own CFL step if local_dt, else dt (dt for cells without waves).
+  subroutine compute_dt(mesh, slam, cfl, local_dt, dt, dtc)
     type(mesh_type), intent(in) :: mesh
     real(kind=DOUBLE), dimension(:), intent(in) :: slam
     real(kind=DOUBLE), intent(in) :: cfl
+    logical, intent(in) :: local_dt
+    real(kind=DOUBLE), intent(out) :: dt
+    real(kind=DOUBLE), dimension(:), intent(out) :: dtc
     integer(kind=ENTIER) :: k, ierr
     dt = huge(1.0_DOUBLE)
     do k = 1, mesh%n_elems
@@ -514,13 +527,20 @@ contains
     end do
     dt = cfl*dt
     call MPI_ALLREDUCE(MPI_IN_PLACE, dt, 1, MPI_DOUBLE_PRECISION, MPI_MIN, MPI_COMM_WORLD, ierr)
-  end function compute_dt
+    dtc = dt
+    if (local_dt) then
+      do k = 1, mesh%n_elems
+        if (slam(k) > 0.0_DOUBLE) dtc(k) = cfl*mesh%elem(k)%volume/slam(k)
+      end do
+    end if
+  end subroutine compute_dt
 
   ! Explicit Euler on owned cells, Manning friction implicit in the discharge;
   ! n_neg, u_max, h_min: running diagnostics.
-  subroutine update(mesh, g, manning, dt, res, sol, n_neg, u_max, h_min)
+  subroutine update(mesh, g, manning, dtc, res, sol, n_neg, u_max, h_min)
     type(mesh_type), intent(in) :: mesh
-    real(kind=DOUBLE), intent(in) :: g, manning, dt
+    real(kind=DOUBLE), intent(in) :: g, manning
+    real(kind=DOUBLE), dimension(:), intent(in) :: dtc
     real(kind=DOUBLE), dimension(:, :), intent(in) :: res
     real(kind=DOUBLE), dimension(:, :), intent(inout) :: sol
     integer(kind=ENTIER), intent(inout) :: n_neg
@@ -529,12 +549,12 @@ contains
     real(kind=DOUBLE) :: h, speed
     do k = 1, mesh%n_elems
       if (mesh%elem(k)%is_ghost) cycle
-      sol(:, k) = sol(:, k) + dt/mesh%elem(k)%volume*res(:, k)
+      sol(:, k) = sol(:, k) + dtc(k)/mesh%elem(k)%volume*res(:, k)
       h = sol(1, k)
       if (h > 0.0_DOUBLE) then
         speed = sqrt(sol(2, k)**2 + sol(3, k)**2)/h
         if (manning > 0.0_DOUBLE) &
-          sol(2:3, k) = sol(2:3, k)/(1.0_DOUBLE + dt*g*manning**2*speed/h**(4.0_DOUBLE/3.0_DOUBLE))
+          sol(2:3, k) = sol(2:3, k)/(1.0_DOUBLE + dtc(k)*g*manning**2*speed/h**(4.0_DOUBLE/3.0_DOUBLE))
         u_max = max(u_max, speed)
         h_min = min(h_min, h)
       else
@@ -592,20 +612,20 @@ contains
   end subroutine write_residual
 
   ! Area-weighted L2 norms of dh/dt and |d(hu,hv)/dt| over the last full step (friction included).
-  function step_norms(mesh, sol, sol0, dt) result(r)
+  function step_norms(mesh, sol, sol0, dtc) result(r)
     type(mesh_type), intent(in) :: mesh
     real(kind=DOUBLE), dimension(:, :), intent(in) :: sol, sol0
-    real(kind=DOUBLE), intent(in) :: dt
+    real(kind=DOUBLE), dimension(:), intent(in) :: dtc
     real(kind=DOUBLE), dimension(2) :: r
     integer(kind=ENTIER) :: k, ierr
     r = 0.0_DOUBLE
     do k = 1, mesh%n_elems
       if (mesh%elem(k)%is_ghost) cycle
-      r(1) = r(1) + mesh%elem(k)%volume*(sol(1, k) - sol0(1, k))**2
-      r(2) = r(2) + mesh%elem(k)%volume*((sol(2, k) - sol0(2, k))**2 + (sol(3, k) - sol0(3, k))**2)
+      r(1) = r(1) + mesh%elem(k)%volume*((sol(1, k) - sol0(1, k))/dtc(k))**2
+      r(2) = r(2) + mesh%elem(k)%volume*((sol(2, k) - sol0(2, k))**2 + (sol(3, k) - sol0(3, k))**2)/dtc(k)**2
     end do
     call MPI_ALLREDUCE(MPI_IN_PLACE, r, 2, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
-    r = sqrt(r)/dt
+    r = sqrt(r)
   end function step_norms
 
   ! Time, step, outgoing discharge of every non-wall BC (inflow negative), net discharge /
