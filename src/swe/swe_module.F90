@@ -5,19 +5,17 @@ module swe_module
   implicit none
 
   private
-  public :: swe_g, swe_h_dry, swe_hllc, swe_two_wave, swe_velocity
+  public :: swe_g, swe_hllc, swe_two_wave, swe_velocity
 
   real(kind=DOUBLE) :: swe_g = 9.81_DOUBLE
-  ! below this depth a cell is dry: zero velocity
-  real(kind=DOUBLE) :: swe_h_dry = 1e-6_DOUBLE
 
 contains
 
-  ! Velocity of a conserved state, zero in a dry cell.
+  ! Velocity of a conserved state; h = 0 exactly (dry) has no velocity: 0, no depth threshold.
   pure function swe_velocity(u) result(v)
     real(kind=DOUBLE), dimension(3), intent(in) :: u
     real(kind=DOUBLE), dimension(2) :: v
-    if (u(1) > swe_h_dry) then
+    if (u(1) > 0.0_DOUBLE) then
       v = u(2:3)/u(1)
     else
       v = 0.0_DOUBLE
@@ -32,10 +30,10 @@ contains
 
     cl = sqrt(swe_g*hl)
     cr = sqrt(swe_g*hr)
-    if (hl <= swe_h_dry) then
+    if (hl <= 0.0_DOUBLE) then
       sl = ur - 2.0_DOUBLE*cr
       sr = ur + cr
-    else if (hr <= swe_h_dry) then
+    else if (hr <= 0.0_DOUBLE) then
       sl = ul - cl
       sr = ul + 2.0_DOUBLE*cl
     else
@@ -60,19 +58,19 @@ contains
     f = 0.0_DOUBLE
     sl = 0.0_DOUBLE
     sr = 0.0_DOUBLE
-    if (hl <= swe_h_dry .and. hr <= swe_h_dry) return
+    if (hl <= 0.0_DOUBLE .and. hr <= 0.0_DOUBLE) return
     cl = sqrt(swe_g*hl)
     cr = sqrt(swe_g*hr)
     pl = 0.5_DOUBLE*swe_g*hl**2
     pr = 0.5_DOUBLE*swe_g*hr**2
 
-    if (hl > swe_h_dry) then
+    if (hl > 0.0_DOUBLE) then
       lambda_l = max(hl*cl, sqrt(hl*max(0.0_DOUBLE, pr - pl)), -hl*(unr - unl))
       sl = unl - lambda_l/hl
     else
       sl = unr - 2.0_DOUBLE*cr
     end if
-    if (hr > swe_h_dry) then
+    if (hr > 0.0_DOUBLE) then
       lambda_r = max(hr*cr, sqrt(hr*max(0.0_DOUBLE, pl - pr)), -hr*(unr - unl))
       sr = unr + lambda_r/hr
     else
@@ -100,7 +98,7 @@ contains
     real(kind=DOUBLE) :: sl, sr, ss, den
 
     f = 0.0_DOUBLE
-    if (hl <= swe_h_dry .and. hr <= swe_h_dry) return
+    if (hl <= 0.0_DOUBLE .and. hr <= 0.0_DOUBLE) return
     call wave_speeds(hl, unl, hr, unr, sl, sr)
 
     ul = [hl, hl*unl]

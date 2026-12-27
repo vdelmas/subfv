@@ -20,6 +20,8 @@ program swe_main
   real(kind=DOUBLE), dimension(:, :), allocatable :: sol, res
   real(kind=DOUBLE), dimension(:), allocatable :: z_vert, zb, slam
   real(kind=DOUBLE) :: t, dt, t_out, vol0, vol, t0
+  ! run diagnostics: smallest CFL step (output steps excluded), largest velocity
+  real(kind=DOUBLE) :: dt_cfl_min = huge(1.0_DOUBLE), u_max_run = 0.0_DOUBLE, h_pos_min = huge(1.0_DOUBLE)
 
   ! namelist
   character(len=255) :: meshfile_path = '', meshfile = 'mesh.cgns', init = 'riemann_x', prefix = 'swe'
@@ -27,12 +29,12 @@ program swe_main
   character(len=255) :: flux = 'two_wave'
   integer(kind=ENTIER) :: n_bc = 0, n_output = 1, n_iter_print = 1000
   character(len=255), dimension(MAX_BC) :: bc_name = '', bc_type = 'wall'
-  real(kind=DOUBLE) :: g = 9.81_DOUBLE, h_dry = 1e-6_DOUBLE, cfl = 0.9_DOUBLE, tmax = 1.0_DOUBLE
+  real(kind=DOUBLE) :: g = 9.81_DOUBLE, cfl = 0.9_DOUBLE, tmax = 1.0_DOUBLE
   real(kind=DOUBLE) :: manning = 0.0_DOUBLE
   real(kind=DOUBLE) :: x0 = 0.0_DOUBLE, h_l = 1.0_DOUBLE, u_l = 0.0_DOUBLE, v_l = 0.0_DOUBLE
   real(kind=DOUBLE) :: h_r = 1.0_DOUBLE, u_r = 0.0_DOUBLE, v_r = 0.0_DOUBLE
   real(kind=DOUBLE) :: xc = 0.0_DOUBLE, yc = 0.0_DOUBLE, radius = 1.0_DOUBLE, eta0 = 1.0_DOUBLE
-  namelist /INPUT_PARAM/ meshfile_path, meshfile, n_bc, bc_name, bc_type, g, h_dry, cfl, tmax, &
+  namelist /INPUT_PARAM/ meshfile_path, meshfile, n_bc, bc_name, bc_type, g, cfl, tmax, &
     manning, init, x0, h_l, u_l, v_l, h_r, u_r, v_r, xc, yc, radius, eta0, n_output, prefix, &
     n_iter_print, flux
 
@@ -45,7 +47,6 @@ program swe_main
   read (funit, nml=INPUT_PARAM)
   close (funit)
   swe_g = g
-  swe_h_dry = h_dry
 
   call read_mesh_msh(mesh, meshfile_path, meshfile, n_bc, bc_name, me, num_procs, mpi_send_recv)
   call build_mesh(mesh, num_procs, mpi_send_recv, .true., .false.)
@@ -76,6 +77,7 @@ program swe_main
     end do
     dt = cfl*dt
     call MPI_ALLREDUCE(MPI_IN_PLACE, dt, 1, MPI_DOUBLE_PRECISION, MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
+    dt_cfl_min = min(dt_cfl_min, dt)
     dt = min(dt, real(i_out + 1, DOUBLE)*t_out - t, tmax - t)
     call update(dt)
     call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 3_ENTIER, sol)
@@ -90,11 +92,15 @@ program swe_main
 
   vol = total_volume()
   call MPI_ALLREDUCE(MPI_IN_PLACE, n_neg_tot, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+  call MPI_ALLREDUCE(MPI_IN_PLACE, u_max_run, 1, MPI_DOUBLE_PRECISION, MPI_MAX, MPI_COMM_WORLD, mpi_ierr)
+  call MPI_ALLREDUCE(MPI_IN_PLACE, h_pos_min, 1, MPI_DOUBLE_PRECISION, MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
   call write_dat()
   if (me == 0) then
     print '(a,i0,a,es12.5,a,f9.3,a)', " [swe] ", iter, " iterations, t = ", t, ", wall ", MPI_WTIME() - t0, " s"
     print '(a,es23.15,a,es23.15,a,es10.2)', " [swe] volume initial ", vol0, " final ", vol, " rel. change ", &
       (vol - vol0)/max(vol0, tiny(1.0_DOUBLE))
+    print '(a,es10.3,a,es10.3,a,es10.3,a,i0)', " [swe] min CFL dt ", dt_cfl_min, ", max |u| ", u_max_run, &
+      ", min positive h ", h_pos_min, ", negative depths ", n_neg_tot
     if (n_neg_tot > 0) print '(a,i0,a)', achar(27)//"[33m [swe] warning: ", n_neg_tot, &
       " negative depths set to 0 (cell updates)"//achar(27)//"[0m"
   end if
@@ -213,7 +219,11 @@ contains
         n_neg_tot = n_neg_tot + 1
         sol(1, k) = 0.0_DOUBLE
       end if
-      if (sol(1, k) <= swe_h_dry) then
+      if (sol(1, k) > 0.0_DOUBLE) then
+        u_max_run = max(u_max_run, norm2(sol(2:3, k))/sol(1, k))
+        h_pos_min = min(h_pos_min, sol(1, k))
+      end if
+      if (sol(1, k) <= 0.0_DOUBLE) then
         sol(2:3, k) = 0.0_DOUBLE
       else if (manning > 0.0_DOUBLE) then
         speed = norm2(sol(2:3, k))/sol(1, k)

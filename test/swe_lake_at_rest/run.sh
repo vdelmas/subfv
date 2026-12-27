@@ -19,11 +19,13 @@ cat > input_data.f <<EOI
 EOI
 mpirun ${MPIRUN_FLAGS} -np $NPROC ../../../../build/subfvswe > log.txt
 grep "\[swe\]" log.txt
+# positivity by construction: no negative depth, ever (no wet/dry threshold)
+grep -q "negative depths 0$" log.txt || { echo "FAILED: negative depths"; exit 1; }
 python3 - <<'PY'
 import glob, numpy as np, sys
 d = np.vstack([np.loadtxt(f, ndmin=2) for f in glob.glob("swe_final_*.dat")])
 h, u, v, zb = d[:, 2], d[:, 3], d[:, 4], d[:, 5]
-wet = h > 1e-6
+wet = h > 0.0
 eta = h + zb
 print("cells %d (wet %d)  max|u| %.2e  max|eta - eta0| on wet cells %.2e  zb in [%.3f, %.3f]"
       % (len(h), wet.sum(), np.hypot(u, v).max(), np.abs(eta[wet] - float(sys.argv[1] if len(sys.argv) > 1 else eta[wet].mean())).max(), zb.min(), zb.max()))

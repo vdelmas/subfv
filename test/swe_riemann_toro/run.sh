@@ -33,6 +33,8 @@ cat > input_data.f <<EOI
 EOI
 mpirun ${MPIRUN_FLAGS} -np $NPROC ../../../../build/subfvswe > log.txt
 grep "\[swe\]" log.txt
+# positivity by construction: no negative depth, ever (no wet/dry threshold)
+grep -q "negative depths 0$" log.txt || { echo "FAILED: negative depths"; exit 1; }
 python3 ../../exact_swe.py $HL $UL $HR $UR $X0 $TMAX 9.8 swe profile | tee err.txt
 python3 -c "import sys; e=float(open('err.txt').read().split('=')[1].split()[0]); sys.exit(0 if e < $TOL else 1)"
 echo "PASSED"
