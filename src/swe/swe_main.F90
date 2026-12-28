@@ -43,9 +43,13 @@ program swe_main
   ! residual.dat written every n_iter_residual steps (as subfvns); steady state: stop once the L2 norms
   ! of dh/dt and |d(hu,hv)/dt| over a full step are below steady_tol times their maximum (0 = off)
   real(kind=DOUBLE) :: steady_tol = 0.0_DOUBLE
+  ! init='restart': state read from the per-rank files <rank>_<restart_file>.vtu (same mesh and rank
+  ! count, checked on zb); the run resumes at t_start and appends to residual.dat
+  character(len=255) :: restart_file = ''
+  real(kind=DOUBLE) :: t_start = 0.0_DOUBLE
   namelist /INPUT_PARAM/ meshfile_path, meshfile, n_bc, bc_name, bc_type, bc_val, g, cfl, tmax, &
     manning, init, x0, h_l, u_l, v_l, h_r, u_r, v_r, eta0, n_output, prefix, n_iter_print, second_order, &
-    steady_tol, n_iter_residual, local_dt
+    steady_tol, n_iter_residual, local_dt, restart_file, t_start
 
   call MPI_INIT(mpi_ierr)
   call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
@@ -68,24 +72,30 @@ program swe_main
   allocate (sol(3, ne), res(3, ne), slam(ne), uc(ne), vc(ne), sol0(3, ne), dtc(ne))
   allocate (grad(2, 3, ne), gnod(2, 3, mesh%n_vert))
   grad = 0.0_DOUBLE
-  call init_sol(mesh, zb, init, x0, [h_l, u_l, v_l], [h_r, u_r, v_r], eta0, sol)
+  if (trim(init) == 'restart') then
+    call read_restart(mesh, zb, restart_file, me, sol)
+  else
+    call init_sol(mesh, zb, init, x0, [h_l, u_l, v_l], [h_r, u_r, v_r], eta0, sol)
+  end if
   call mpi_memory_exchange(mpi_send_recv, ne, 3_ENTIER, sol)
   vol0 = total_volume(mesh, sol)
 
+  t_out = tmax/real(max(n_output, 1), DOUBLE)
   t = 0.0_DOUBLE
+  if (trim(init) == 'restart') t = t_start
   iter = 0
-  i_out = 0
+  ! a restart continues the output numbering after the last output time reached
+  i_out = int(t/t_out*(1.0_DOUBLE + 1e-12_DOUBLE), ENTIER)
   n_neg = 0
   dt_min = huge(1.0_DOUBLE)
   u_max = 0.0_DOUBLE
   h_min = huge(1.0_DOUBLE)
-  call write_output(mesh, sol, zb, prefix, i_out)
-  t_out = tmax/real(max(n_output, 1), DOUBLE)
+  if (trim(init) /= 'restart') call write_output(mesh, sol, zb, prefix, i_out)
   n_own = real(count(.not. mesh%elem(1:ne)%is_ghost), DOUBLE)
   call MPI_ALLREDUCE(MPI_IN_PLACE, n_own, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
   rmax = 0.0_DOUBLE
   rnorm = 0.0_DOUBLE
-  call open_residual_file(me, n_bc, bc_name, bck, fn_res)
+  call open_residual_file(me, n_bc, bc_name, bck, trim(init) == 'restart', fn_res)
   t_loop = MPI_WTIME()
   do while (t < tmax*(1.0_DOUBLE - 1e-12_DOUBLE))
     call stage_residual(mesh, mpi_send_recv, sol, zb, g, bck, bc_val, len_bc, second_order, &
@@ -221,6 +231,63 @@ contains
       end select
     end do
   end subroutine setup_bc
+
+  ! (h, hu, hv) of the owned cells from this rank's VTU output; zb must match (same mesh and partition).
+  subroutine read_restart(mesh, zb, restart_file, me, sol)
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(:), intent(in) :: zb
+    character(len=*), intent(in) :: restart_file
+    integer(kind=ENTIER), intent(in) :: me
+    real(kind=DOUBLE), dimension(:, :), intent(out) :: sol
+    real(kind=DOUBLE), dimension(size(zb)) :: zr
+    integer(kind=ENTIER) :: fu, ios, n_bad, ierr
+    character(len=255) :: fname
+    write (fname, '(i0,a,a,a)') me, "_", trim(restart_file), ".vtu"
+    open (newunit=fu, file=trim(fname), status="old", action="read", iostat=ios)
+    n_bad = merge(0, 1, ios == 0)
+    call MPI_ALLREDUCE(MPI_IN_PLACE, n_bad, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, ierr)
+    if (n_bad > 0) call fatal("restart: a rank cannot open its file <rank>_"//trim(restart_file)//".vtu")
+    sol = 0.0_DOUBLE
+    zr = 0.0_DOUBLE
+    n_bad = 0
+    call read_vtu_array(mesh, fu, "h", sol(1, :), n_bad)
+    call read_vtu_array(mesh, fu, "hu", sol(2, :), n_bad)
+    call read_vtu_array(mesh, fu, "hv", sol(3, :), n_bad)
+    call read_vtu_array(mesh, fu, "zb", zr, n_bad)
+    close (fu)
+    n_bad = n_bad + count(abs(zr - zb) > 1e-9_DOUBLE*(1.0_DOUBLE + abs(zb)) .and. .not. mesh%elem(1:size(zb))%is_ghost)
+    call MPI_ALLREDUCE(MPI_IN_PLACE, n_bad, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, ierr)
+    if (n_bad > 0) call fatal("restart: "//trim(restart_file)//" does not match the mesh (other mesh or rank count?)")
+  end subroutine read_restart
+
+  ! DataArray 'name' of an open VTU, searched from the file start; values in owned-cell order.
+  ! n_bad counts a missing array or unreadable values (the caller reduces it over the ranks).
+  subroutine read_vtu_array(mesh, fu, name, v, n_bad)
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: fu
+    character(len=*), intent(in) :: name
+    real(kind=DOUBLE), dimension(:), intent(inout) :: v
+    integer(kind=ENTIER), intent(inout) :: n_bad
+    character(len=512) :: line
+    integer(kind=ENTIER) :: k, ios
+    rewind (fu)
+    do
+      read (fu, '(a)', iostat=ios) line
+      if (ios /= 0) then
+        n_bad = n_bad + 1
+        return
+      end if
+      if (index(line, "Name='"//name//"'") > 0) exit
+    end do
+    do k = 1, size(v)
+      if (mesh%elem(k)%is_ghost) cycle
+      read (fu, *, iostat=ios) v(k)
+      if (ios /= 0) then
+        n_bad = n_bad + 1
+        return
+      end if
+    end do
+  end subroutine read_vtu_array
 
   ! riemann_x: (h, u, v) = wl for x < x0, wr beyond; lake_at_rest: flat level eta0.
   subroutine init_sol(mesh, zb, init, x0, wl, wr, eta0, sol)
@@ -588,15 +655,22 @@ contains
   end function total_volume
 
   ! residual.dat on rank 0, with a header naming the columns.
-  subroutine open_residual_file(me, n_bc, bc_name, bck, fn)
+  subroutine open_residual_file(me, n_bc, bc_name, bck, append, fn)
     integer(kind=ENTIER), intent(in) :: me, n_bc
     character(len=*), dimension(:), intent(in) :: bc_name
     integer(kind=ENTIER), dimension(0:), intent(in) :: bck
+    logical, intent(in) :: append
     integer(kind=ENTIER), intent(out) :: fn
     integer(kind=ENTIER) :: k
     fn = -1
     if (me /= 0) return
-    open (newunit=fn, file="residual.dat", status="replace")
+    if (append) then
+      ! restart: iter starts again at 0 and the residuals are relative to the restarted run's maximum
+      open (newunit=fn, file="residual.dat", status="unknown", position="append")
+      write (fn, '(a)', advance='no') "# restart: iter from 0, maxima reset;"
+    else
+      open (newunit=fn, file="residual.dat", status="replace")
+    end if
     write (fn, '(a)', advance='no') "# iter t wall_s res_h res_q res_h/max res_q/max"
     do k = 1, n_bc
       if (bck(k) /= BC_WALL) write (fn, '(a,a)', advance='no') " Q_", trim(bc_name(k))
