@@ -318,11 +318,14 @@ contains
     end do
 
     central_grad = central_grad/central_weight_sum
-    grad(:, :) = grad(:, :) &
-      + central_weight_sum/(eps+OI(central_grad(:, :)))**2 &
-      * central_grad(:, :)
-    weight_sum(:) = weight_sum(:) &
-      + central_weight_sum/(eps+OI(central_grad(:, :)))**2
+    ! central weight per variable (OI(central_grad(:, :)) only read grad rho)
+    do var=1, 5
+      grad(:, var) = grad(:, var) &
+        + central_weight_sum/(eps+OI(central_grad(:, var)))**2 &
+        * central_grad(:, var)
+      weight_sum(var) = weight_sum(var) &
+        + central_weight_sum/(eps+OI(central_grad(:, var)))**2
+    end do
 
     do var=1, 5
       grad(:, var) = grad(:, var)/weight_sum(var)
