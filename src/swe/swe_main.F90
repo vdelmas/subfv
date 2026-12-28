@@ -7,6 +7,7 @@
 ! The procedures only use their arguments (and the BC_* constants): movable to a module.
 program swe_main
   use mpi
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use precision_module
   use mpi_module
   use mesh_module
@@ -27,6 +28,7 @@ program swe_main
   real(kind=DOUBLE), dimension(0:MAX_BC) :: qbc, len_bc
   real(kind=DOUBLE) :: t, dt, dt_clip, t_out, vol0, t0, dt_min, u_max, h_min, t_loop, n_own
   real(kind=DOUBLE), dimension(2) :: rnorm, rmax
+  character(len=255) :: msg
 
   character(len=255) :: meshfile_path = '', meshfile = 'mesh.cgns', init = 'riemann_x', prefix = 'swe'
   integer(kind=ENTIER) :: n_bc = 0, n_output = 1, n_iter_print = 1000, n_iter_residual = 100, fn_res
@@ -117,6 +119,12 @@ program swe_main
       rnorm = step_norms(mesh, sol, sol0, dtc)
       rmax = max(rmax, rnorm)
       call write_residual(me, fn_res, iter, t, MPI_WTIME() - t_loop, rnorm, rmax, n_bc, bck, qbc)
+      ! the residual is a global sum, so a NaN/Inf in any owned cell reaches every rank
+      if (.not. all(ieee_is_finite(rnorm))) then
+        call write_output(mesh, sol, zb, prefix, i_out + 1)
+        write (msg, '(a,i0,a,i0)') "NaN/Inf in the solution at iteration ", iter, ": state written as output ", i_out + 1
+        call fatal(trim(msg))
+      end if
       if (maxval(rnorm/max(rmax, tiny(1.0_DOUBLE))) < steady_tol) then
         if (me == 0) print '(a,es10.3)', " [swe] steady state: relative residuals of h and (hu,hv) below ", steady_tol
         exit
