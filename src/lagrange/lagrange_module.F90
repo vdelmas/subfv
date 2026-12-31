@@ -24,6 +24,9 @@ module lagrange_module
   ! Facteur du terme d'extrapolation EN TEMPS de la reconstruction (les 11 sites
   ! en 0.5*dt). 1 = MUSCL-Hancock ; 0 = reconstruction SPATIALE seule, pour RK2.
   real(kind=DOUBLE), public :: rec_dt_fac = 1.0_DOUBLE
+  ! Coquille de Kidder (init = 19).
+  real(kind=DOUBLE), parameter :: kid_ri = 0.9_DOUBLE, kid_re = 1.0_DOUBLE
+  real(kind=DOUBLE), parameter :: kid_rhoi = 1.0_DOUBLE, kid_rhoe = 2.0_DOUBLE
   ! Poids non lineaire de la moyenne des gradients nodaux pour la VITESSE.
   ! 'gradp' (DEFAUT) : le meme poids que la pression, en |grad p|.
   ! 'divv'  : poids en |trace(grad v)|, c'est-a-dire en |div v|.
@@ -1254,6 +1257,8 @@ module lagrange_module
   ! Mach number of the Gresho vortex (init = 11): sets the pressure level
   ! p0 = 1/(gamma*Ma^2). Settable from the INPUT_PARAM namelist.
   real(kind=DOUBLE) :: gresho_mach = 1.0e-2_DOUBLE
+  ! Intensite du vortex isentropique (init = 2) ; 10.0828 = cas quasi-vide de Zhang-Shu / ADER-MOOD.
+  real(kind=DOUBLE), public :: vortex_beta = 5.0_DOUBLE
   ! --- init = 13 : onde acoustique plane traversant un vortex de Gresho
   ! (Bruel, Delmas, Jung, Perrier 2019, section 4.2.2). Les deux morceaux sont
   ! activables separement : le montage se fait par etapes, le vortex seul puis
@@ -8693,6 +8698,21 @@ contains
         sol(5, i) = (1.0_DOUBLE + mesh%elem(i)%coord(1) + mesh%elem(i)%coord(2)) &
                     / (gamma_arr(i) - 1.0_DOUBLE)
       end do
+    else if( init == 19 ) then
+      ! Kidder, moyenne de maille exacte ; gamma doit valoir 1 + 2/d.
+      block
+        integer(kind=ENTIER) :: nd
+        nd = 3
+        if (boundary_2d) nd = 2
+        if (abs(gamma_arr(1) - (1.0_DOUBLE + 2.0_DOUBLE/real(nd, DOUBLE))) > 1.0e-12_DOUBLE) then
+          if (me == 0) print*, "ERREUR Kidder : gamma =", gamma_arr(1), " mais la solution exacte exige", &
+            1.0_DOUBLE + 2.0_DOUBLE/real(nd, DOUBLE), " en dimension", nd, " (gamma_uniform)"
+          error stop 3
+        end if
+        do i = 1, mesh%n_elems
+          call kidder_cell_average(mesh, i, 0.0_DOUBLE, gamma_arr(i), nd, sol(:, i))
+        end do
+      end block
     else if( init == 18 ) then
       ! Test de gradient : p = 1 + x + y et v = (0,3x + 0,2y, -0,1x + 0,4y, 0), rho = 1.
       ! grad_p = (1,1,0), grad_vx = (0,3;0,2;0), grad_vy = (-0,1;0,4;0), div_v = 0,7.
@@ -8847,7 +8867,7 @@ contains
     real(kind=DOUBLE), dimension(3) :: center_coord, vel
     real(kind=DOUBLE) :: beta, r
 
-    beta = 5.0_DOUBLE
+    beta = vortex_beta
     vel(:) = (/0.0_DOUBLE, 0.0_DOUBLE, 0.0_DOUBLE/)
     center_coord(:) = (/0.0_DOUBLE, 0.0_DOUBLE, 0.0_DOUBLE/) + vel*t
     r = (coord(1) - center_coord(1))**2 + (coord(2) - center_coord(2))**2
@@ -9488,6 +9508,153 @@ contains
       u_avg(1)   = 1.0_DOUBLE/w(1)
     end if
   end subroutine isentropic_vortex_cell_average
+
+  ! Kidder : coquille isentrope (s = 1), r_i = 0,9, r_e = 1, rho_i = 1, rho_e = 2.
+  ! Solution autosemblable x(t) = h(t) X, h = sqrt(1 - t^2/tau^2), seulement si gamma = 1 + 2/nd.
+  pure function kidder_tau(gam) result(tau)
+    implicit none
+    real(kind=DOUBLE), intent(in) :: gam
+    real(kind=DOUBLE) :: tau
+    tau = sqrt((gam - 1.0_DOUBLE)*(kid_re**2 - kid_ri**2) &
+             / (2.0_DOUBLE*gam*(kid_rhoe**(gam - 1.0_DOUBLE) - kid_rhoi**(gam - 1.0_DOUBLE))))
+  end function kidder_tau
+
+  ! Densite initiale au rayon r.
+  pure function kidder_rho0(r, gam) result(rho)
+    implicit none
+    real(kind=DOUBLE), intent(in) :: r, gam
+    real(kind=DOUBLE) :: rho
+    rho = (((kid_re**2 - r**2)*kid_rhoi**(gam - 1.0_DOUBLE) + (r**2 - kid_ri**2)*kid_rhoe**(gam - 1.0_DOUBLE)) &
+          / (kid_re**2 - kid_ri**2))**(1.0_DOUBLE/(gam - 1.0_DOUBLE))
+  end function kidder_rho0
+
+  ! w = (rho, v, p) exact au point coord ; nd = 2 (couronne extrudee) ou 3 (sphere).
+  pure subroutine sol_kidder(coord, t, gam, nd, w)
+    implicit none
+    real(kind=DOUBLE), dimension(3), intent(in) :: coord
+    real(kind=DOUBLE), intent(in) :: t, gam
+    integer(kind=ENTIER), intent(in) :: nd
+    real(kind=DOUBLE), dimension(5), intent(out) :: w
+    real(kind=DOUBLE) :: tau, h2
+
+    tau = kidder_tau(gam)
+    h2 = 1.0_DOUBLE - (t/tau)**2
+    w(1) = kidder_rho0(norm2(coord(1:nd))/sqrt(h2), gam)/h2**(1.0_DOUBLE/(gam - 1.0_DOUBLE))
+    w(2:4) = 0.0_DOUBLE
+    w(2:1+nd) = -t/(tau**2*h2)*coord(1:nd)
+    w(5) = w(1)**gam
+  end subroutine sol_kidder
+
+  ! Pression exacte sur le bord materiel de rayon initial r_init.
+  pure function kidder_p_bc(r_init, t, gam) result(p)
+    implicit none
+    real(kind=DOUBLE), intent(in) :: r_init, t, gam
+    real(kind=DOUBLE) :: p
+    p = kidder_rho0(r_init, gam)**gam*(1.0_DOUBLE - (t/kidder_tau(gam))**2)**(-gam/(gam - 1.0_DOUBLE))
+  end function kidder_p_bc
+
+  ! Moyenne de maille exacte de (tau, v, E), par quadrature.
+  subroutine kidder_cell_average(mesh, i, t, gam, nd, u_avg)
+    use quadrature_module, only: volume_quad_pts
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: i, nd
+    real(kind=DOUBLE), intent(in) :: t, gam
+    real(kind=DOUBLE), dimension(5), intent(out) :: u_avg
+
+    integer(kind=ENTIER) :: k, q, n_v
+    real(kind=DOUBLE) :: vol_q, m_q
+    real(kind=DOUBLE), dimension(5) :: w
+    real(kind=DOUBLE), dimension(:, :), allocatable :: vcoords, pts
+    real(kind=DOUBLE), dimension(:), allocatable :: wts
+
+    n_v = mesh%elem(i)%n_vert
+    if (n_v /= 4 .and. n_v /= 5 .and. n_v /= 6 .and. n_v /= 8) then
+      print*, "ERREUR Kidder : maille", i, "a", n_v, "sommets, pas de quadrature"
+      error stop 3
+    end if
+    allocate(vcoords(3, n_v))
+    do k = 1, n_v
+      vcoords(:, k) = mesh%vert(mesh%elem(i)%vert(k))%coord
+    end do
+    call volume_quad_pts(n_v, vcoords, 3_ENTIER, pts, wts)
+    u_avg = 0.0_DOUBLE; vol_q = 0.0_DOUBLE; m_q = 0.0_DOUBLE
+    do q = 1, size(wts)
+      call sol_kidder(pts(:, q), t, gam, nd, w)
+      u_avg(2:4) = u_avg(2:4) + wts(q)*w(1)*w(2:4)
+      u_avg(5)   = u_avg(5) + wts(q)*(w(5)/(gam - 1.0_DOUBLE) + 0.5_DOUBLE*w(1)*norm2(w(2:4))**2)
+      m_q   = m_q + wts(q)*w(1)
+      vol_q = vol_q + wts(q)
+    end do
+    u_avg(2:5) = u_avg(2:5)/m_q
+    u_avg(1)   = vol_q/m_q
+  end subroutine kidder_cell_average
+
+  ! Erreurs L1/L2/Linf sur rho contre la moyenne de maille exacte, et erreur moyenne
+  ! sur le rayon des sommets des bords 'inner' (r_i) et 'outer' (r_e).
+  subroutine compute_error_kidder(mesh, sol, t, gamma_arr, nd, h_extrude, n_bc, bc_name, &
+      h, l1err, l2err, linferr, rint_err, rext_err)
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
+    real(kind=DOUBLE), dimension(mesh%n_elems), intent(in) :: gamma_arr
+    real(kind=DOUBLE), intent(in) :: t, h_extrude
+    integer(kind=ENTIER), intent(in) :: nd, n_bc
+    character(len=255), dimension(n_bc), intent(in) :: bc_name
+    real(kind=DOUBLE), intent(out) :: h, l1err, l2err, linferr, rint_err, rext_err
+
+    integer(kind=ENTIER) :: i, j, ib, mpi_ierr
+    real(kind=DOUBLE) :: rho_ex, w_i, hk
+    real(kind=DOUBLE), dimension(5) :: u_avg
+    real(kind=DOUBLE), dimension(8) :: buf
+
+    ! buf : err1, err2, poids, mailles, somme |dr| et nombre de sommets interieurs puis exterieurs
+    buf = 0.0_DOUBLE
+    linferr = 0.0_DOUBLE
+    do i = 1, mesh%n_elems
+      if (mesh%elem(i)%is_ghost) cycle
+      call kidder_cell_average(mesh, i, t, gamma_arr(i), nd, u_avg)
+      rho_ex = 1.0_DOUBLE/u_avg(1)
+      w_i = mesh%elem(i)%volume/h_extrude
+      buf(1) = buf(1) + w_i*abs(1.0_DOUBLE/sol(1, i) - rho_ex)
+      buf(2) = buf(2) + w_i*(1.0_DOUBLE/sol(1, i) - rho_ex)**2
+      buf(3) = buf(3) + w_i
+      buf(4) = buf(4) + 1.0_DOUBLE
+      linferr = max(linferr, abs(1.0_DOUBLE/sol(1, i) - rho_ex))
+    end do
+
+    hk = sqrt(1.0_DOUBLE - (t/kidder_tau(gamma_arr(1)))**2)
+    do i = 1, mesh%n_vert
+      if (mesh%vert(i)%is_ghost) cycle
+      do j = 1, mesh%vert(i)%n_sub_faces_neigh
+        ib = -mesh%face(mesh%sub_face(mesh%vert(i)%sub_face_neigh(j))%mesh_face)%right_neigh
+        if (ib < 1 .or. ib > n_bc) cycle
+        if (trim(bc_name(ib)) == 'inner') then
+          buf(5) = buf(5) + abs(norm2(mesh%vert(i)%coord(1:nd)) - hk*kid_ri)
+          buf(6) = buf(6) + 1.0_DOUBLE
+          exit
+        else if (trim(bc_name(ib)) == 'outer') then
+          buf(7) = buf(7) + abs(norm2(mesh%vert(i)%coord(1:nd)) - hk*kid_re)
+          buf(8) = buf(8) + 1.0_DOUBLE
+          exit
+        end if
+      end do
+    end do
+
+    call MPI_ALLREDUCE(MPI_IN_PLACE, buf, 8, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+    call MPI_ALLREDUCE(MPI_IN_PLACE, linferr, 1, MPI_DOUBLE_PRECISION, MPI_MAX, MPI_COMM_WORLD, mpi_ierr)
+    h = (buf(3)/buf(4))**(1.0_DOUBLE/real(nd, DOUBLE))
+    l1err = buf(1)/buf(3)
+    l2err = sqrt(buf(2)/buf(3))
+    rint_err = buf(5)/max(1.0_DOUBLE, buf(6))
+    rext_err = buf(7)/max(1.0_DOUBLE, buf(8))
+    if (buf(6) == 0.0_DOUBLE .or. buf(8) == 0.0_DOUBLE) then
+      print*, "ERREUR Kidder : aucun sommet sur le bord 'inner' ou 'outer'"
+      error stop 3
+    end if
+  end subroutine compute_error_kidder
 
   ! Exact cell average of the Lagrangian conserved state (tau, u, E) over cell i.
   subroutine taylor_green_cell_average(mesh, i, u_avg)

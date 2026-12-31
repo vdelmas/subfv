@@ -91,7 +91,8 @@ program main
   logical :: grad_weno = .true.
   logical :: grad_gg_corrected = .false.
   real(kind=DOUBLE) :: grad_eps_weno = 0.0_DOUBLE   ! <=0 -> tiny(), the historical value
-  real(kind=DOUBLE) :: h_err, l1err, l2err, linferr
+  real(kind=DOUBLE) :: h_err, l1err, l2err, linferr, rint_err, rext_err, t_bc
+  integer(kind=ENTIER) :: nd_kid
 
   namelist /INPUT_PARAM/ &
     meshfile_path, meshfile, &
@@ -120,7 +121,7 @@ program main
     sol_uniform, boundary_2d, &
     n_sol_vtu, second_order, iso_weight_mode, compute_error, grad_weno, grad_gg_corrected, grad_eps_weno, &
     gresho_mach, gamma_uniform, vac_vortex, vac_wave, dt_at_step_start, dt_n_iter, trace_every, time_scheme, grad_weight_v, &
-    wall_mode, grad_eps_vol, vp_gcorr, geom_nonplanar
+    wall_mode, grad_eps_vol, vp_gcorr, geom_nonplanar, vortex_beta
 
   call MPI_INIT(mpi_ierr)
   call MPI_COMM_SIZE(MPI_COMM_WORLD, num_procs, mpi_ierr)
@@ -133,11 +134,11 @@ program main
   read(unit=fn, nml=INPUT_PARAM)
   close(fn)
 
-  ! compute_error n'a de solution exacte que pour le vortex (init 2) et Taylor-Green (init 10) :
+  ! compute_error n'a de solution exacte que pour le vortex (2), Taylor-Green (10) et Kidder (19) :
   ! refuser au demarrage plutot que calculer une erreur contre la mauvaise solution.
-  if (compute_error .and. init /= 2 .and. init /= 10) then
+  if (compute_error .and. init /= 2 .and. init /= 10 .and. init /= 19) then
     if (me == 0) print*, "ERREUR : compute_error = .true. avec init =", init, &
-      " -- solution exacte connue seulement pour init = 2 (vortex) et init = 10 (Taylor-Green)."
+      " -- solution exacte connue seulement pour init = 2 (vortex), 10 (Taylor-Green) et 19 (Kidder)."
     error stop 3
   end if
 
@@ -564,6 +565,17 @@ program main
     do istage = 1, nstage
 
     do it_dt = 1, max(1, dt_n_iter)
+
+    ! Kidder : pression exacte sur 'inner'/'outer' au temps des flux (t^{n+1/2}, t^n au predicteur RK2).
+    if (init == 19) then
+      t_bc = t + 0.5_DOUBLE*dt
+      if (rk2_time .and. istage == 1) t_bc = t
+      do i = 1, n_bc
+        if (trim(bc_name(i)) == 'inner') bc_val(1, i) = kidder_p_bc(kid_ri, t_bc, gamma_uniform)
+        if (trim(bc_name(i)) == 'outer') bc_val(1, i) = kidder_p_bc(kid_re, t_bc, gamma_uniform)
+        if (trim(bc_type(i)) == 'pressure') bc_p(i) = bc_val(1, i)
+      end do
+    end if
 
     if (second_order .or. pos_base_mode == 'WE') then
       call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
@@ -1189,6 +1201,12 @@ program main
         l1err, l2err, linferr)
     else if (init == 2) then
       call compute_error_vortex(mesh, new_sol, t, h_extrude, h_err, l1err, l2err, linferr)
+    else if (init == 19) then
+      nd_kid = 3
+      if (boundary_2d) nd_kid = 2
+      call compute_error_kidder(mesh, new_sol, t, gamma_arr, nd_kid, h_extrude, n_bc, bc_name(1:n_bc), &
+        h_err, l1err, l2err, linferr, rint_err, rext_err)
+      if (me == 0) print *, "KIDDER t=", t, "h=", h_err, "Rint=", rint_err, "Rext=", rext_err
     else
       ! Inatteignable (refuse au demarrage) : garde contre un repli silencieux sur le vortex.
       if (me == 0) print*, "ERREUR : pas de solution exacte pour init =", init
