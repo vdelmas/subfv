@@ -3,6 +3,7 @@ module ns_euler_recon_module
   use mesh_module
   use ns_euler_primitives_module
   use mesh_geometry_module, only: elem_length
+  use ns_global_data_module, only: limiter_per_variable
   implicit none
 
 contains
@@ -78,6 +79,9 @@ contains
 
     integer(kind=ENTIER) :: me, mpi_ierr
 
+    if (limiter_per_variable) then
+      call relaxed_mp_per_variable(mesh, sol, i, grad); return
+    end if
     call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
 
     !Compute min max
@@ -126,6 +130,51 @@ contains
     end do
     grad(:, :, i) = omega * grad(:, :, i)
   end subroutine relaxed_maximum_principle
+
+  subroutine relaxed_mp_per_variable(mesh, sol, i, grad)
+    ! Same 1 % relaxed maximum principle, but each primitive variable (rho, u, v, w, p) has its own
+    ! bounds and its own factor, instead of one factor set by rho and p for all five gradients.
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
+    integer(kind=ENTIER), intent(in) :: i
+    real(kind=DOUBLE), dimension(3, 5, mesh%n_elems), intent(inout) :: grad
+
+    integer(kind=ENTIER) :: j, k, id_vert, var
+    real(kind=DOUBLE), dimension(5) :: wmin, wmax, sol_w, w_k, dw, omega
+    real(kind=DOUBLE) :: vm
+    real(kind=DOUBLE), parameter :: tol = 1e-8_DOUBLE, relax = 1e-2_DOUBLE
+
+    wmin = 1e100_DOUBLE; wmax = -1e100_DOUBLE; vm = 0.0_DOUBLE
+    do j=1, mesh%elem(i)%n_vert
+      id_vert = mesh%elem(i)%vert(j)
+      do k=1, mesh%vert(id_vert)%n_elems_neigh
+        w_k = conserv_to_primit(sol(:, mesh%vert(id_vert)%elem_neigh(k)))
+        wmin = min(wmin, w_k); wmax = max(wmax, w_k); vm = max(vm, norm2(w_k(2:4)))
+      end do
+    end do
+    ! relaxation: 1 % of the value for rho and p, 1 % of the largest |V| for u, v, w
+    wmin(1) = (1.0_DOUBLE - relax)*wmin(1); wmax(1) = (1.0_DOUBLE + relax)*wmax(1)
+    wmin(5) = (1.0_DOUBLE - relax)*wmin(5); wmax(5) = (1.0_DOUBLE + relax)*wmax(5)
+    wmin(2:4) = wmin(2:4) - relax*vm; wmax(2:4) = wmax(2:4) + relax*vm
+
+    sol_w = conserv_to_primit(sol(:, i)); omega = 1.0_DOUBLE
+    do j=1, mesh%elem(i)%n_vert
+      id_vert = mesh%elem(i)%vert(j)
+      dw = matmul(transpose(grad(:, :, i)), mesh%vert(id_vert)%coord - mesh%elem(i)%coord)
+      do var=1, 5
+        if (dw(var) < 0.0_DOUBLE) then
+          omega(var) = min(omega(var), max(0.0_DOUBLE, (sol_w(var) - wmin(var))/(tol - dw(var))))
+        else
+          omega(var) = min(omega(var), max(0.0_DOUBLE, (wmax(var) - sol_w(var))/(tol + dw(var))))
+        end if
+      end do
+    end do
+    do var=1, 5
+      grad(:, var, i) = omega(var)*grad(:, var, i)
+    end do
+  end subroutine relaxed_mp_per_variable
 
   subroutine physical_slope_limiter(mesh, sol, i, grad)
     use mpi

@@ -275,6 +275,8 @@ module ns_global_data_module
   ! oscillating modes of the point-implicit step (always on when second_order)
   logical :: time_rk2 = .FALSE.
   integer(kind=ENTIER) :: method = 4
+  ! second order: relaxed maximum principle with bounds and factor per primitive variable (namelist)
+  logical :: limiter_per_variable = .FALSE.
 
   !Scheme
   character(len=255) :: scheme = ""
@@ -416,7 +418,7 @@ contains
       n_bc, bc_name, bc_type, bc_val, &
       bc_type_V, bc_val_V, bc_type_T, bc_val_T, &
       n_iter_print, n_iter_write_sol, &
-      second_order, time_rk2, method, &
+      second_order, time_rk2, method, limiter_per_variable, &
       scheme, exclude_bound_vert, &
       activate_diffusion, &
       zb_lag_mode, zb_adv_mode, zb_eps_mode, zb_eps_coef, &
