@@ -13,7 +13,7 @@ module cgns_dist_read_module
     Unstructured, NODE, BAR_2, TRI_3, QUAD_4, TETRA_4, PYRA_5, PENTA_6, HEXA_8, &
     MIXED, NGON_n, NFACE_n, LongInteger, RealDouble, &
     PointRange, PointList, ElementRange, ElementList, &
-    Vertex, CellCenter, FaceCenter
+    Vertex, CellCenter, FaceCenter, EdgeCenter
   implicit none
 
   private
@@ -36,6 +36,8 @@ module cgns_dist_read_module
 
   type :: cgns_mesh_file_type
     integer :: fn = -1, base = 1, zone = 1
+    ! 3: tetra..hexa cells, polygon faces ; 2: tri/quad cells, BAR_2 faces
+    integer :: cell_dim = 3, n_coords = 3
     integer(kind=ENTIER_D) :: n_nodes = 0
     integer(kind=ENTIER_D) :: n_vol_space = 0, n_face_space = 0
     integer :: n_sections = 0
@@ -74,6 +76,8 @@ contains
     integer(cgenum_t), intent(in) :: etype
 
     select case (etype)
+    case (BAR_2)
+      npe_of = 2
     case (TRI_3)
       npe_of = 3
     case (QUAD_4, TETRA_4)
@@ -89,11 +93,15 @@ contains
     end select
   end function npe_of
 
-  ! CGNS 3D element type -> gmsh elem_kind used throughout subfv.
+  ! CGNS cell type -> gmsh elem_kind used throughout subfv.
   pure integer function gmsh_kind_of(etype)
     integer(cgenum_t), intent(in) :: etype
 
     select case (etype)
+    case (TRI_3)
+      gmsh_kind_of = 2
+    case (QUAD_4)
+      gmsh_kind_of = 3
     case (TETRA_4)
       gmsh_kind_of = 4
     case (HEXA_8)
@@ -117,6 +125,27 @@ contains
     integer(cgenum_t), intent(in) :: etype
     is_2d_type = (etype == TRI_3 .or. etype == QUAD_4)
   end function is_2d_type
+
+  ! Cells and faces of a cell_dim mesh: 3D -> volumes / polygons, 2D -> polygons / bars.
+  pure logical function is_cell_type(dim, etype)
+    integer, intent(in) :: dim
+    integer(cgenum_t), intent(in) :: etype
+    if (dim == 2) then
+      is_cell_type = is_2d_type(etype)
+    else
+      is_cell_type = is_3d_type(etype)
+    end if
+  end function is_cell_type
+
+  pure logical function is_face_type(dim, etype)
+    integer, intent(in) :: dim
+    integer(cgenum_t), intent(in) :: etype
+    if (dim == 2) then
+      is_face_type = (etype == BAR_2)
+    else
+      is_face_type = is_2d_type(etype)
+    end if
+  end function is_face_type
 
   ! NODE/BAR elements are ignored; any other unsupported type is an error.
   pure logical function is_ignored_type(etype)
@@ -145,8 +174,10 @@ contains
 
     call cg_base_read_f(cf%fn, cf%base, bname, cell_dim, phys_dim, ier)
     call cg_check(ier, "cg_base_read")
-    if (cell_dim /= 3 .or. phys_dim /= 3) &
-      call fatal("CGNS: only 3D meshes (cell_dim = phys_dim = 3) are supported")
+    if (.not. ((cell_dim == 3 .and. phys_dim == 3) .or. &
+      (cell_dim == 2 .and. (phys_dim == 2 .or. phys_dim == 3)))) &
+      call fatal("CGNS: only cell_dim = phys_dim = 3, or cell_dim = 2 (phys_dim 2 or 3), are supported")
+    cf%cell_dim = cell_dim
 
     call cg_nzones_f(cf%fn, cf%base, nzones, ier)
     call cg_check(ier, "cg_nzones")
@@ -164,8 +195,11 @@ contains
 
     call cg_ncoords_f(cf%fn, cf%base, cf%zone, ncoords, ier)
     call cg_check(ier, "cg_ncoords")
-    if (ncoords /= 3) call fatal("CGNS: 3 coordinate arrays expected")
-    do i = 1, 3
+    if (ncoords /= 3 .and. .not. (cell_dim == 2 .and. ncoords == 2)) &
+      call fatal("CGNS: 3 coordinate arrays expected (2 allowed for a 2D mesh)")
+    cf%n_coords = ncoords
+    cf%coord_name = ""
+    do i = 1, ncoords
       call cg_coord_info_f(cf%fn, cf%base, cf%zone, i, dtype, cf%coord_name(i), ier)
       call cg_check(ier, "cg_coord_info")
     end do
@@ -185,9 +219,11 @@ contains
       if (cf%sec(s)%iend > int(huge(1_ENTIER), ENTIER_D)) &
         call fatal("CGNS: element ids beyond 32-bit ENTIER range")
 
-      if (is_3d_type(etype) .or. etype == NFACE_n) then
+      if (cell_dim == 2 .and. (etype == NGON_n .or. etype == NFACE_n)) then
+        call fatal("CGNS: NGON_n/NFACE_n sections are not supported in a 2D mesh")
+      else if (is_cell_type(cell_dim, etype) .or. etype == NFACE_n) then
         cf%sec(s)%in_vol_space = .true.
-      else if (is_2d_type(etype) .or. etype == NGON_n) then
+      else if (is_face_type(cell_dim, etype) .or. etype == NGON_n) then
         cf%sec(s)%in_face_space = .true.
       else if (etype == MIXED) then
         cf%sec(s)%in_vol_space = .true.
@@ -224,7 +260,7 @@ contains
       end if
     end do
 
-    if (cf%n_vol_space == 0) call fatal("CGNS: no 3D element section in mesh")
+    if (cf%n_vol_space == 0) call fatal("CGNS: no cell section in mesh")
   end subroutine cgns_open_mesh
 
   subroutine cgns_close_mesh(cf)
@@ -307,7 +343,7 @@ contains
       e2 = cf%sec(s)%istart + (b - cf%sec(s)%vol_off - 1)
       et = cf%sec(s)%etype
 
-      if (is_3d_type(et)) then
+      if (is_cell_type(cf%cell_dim, et)) then
         npe = npe_of(et)
         call read_fixed_range(cf, s, e1, e2, npe, conn)
         do j = 0, e2 - e1
@@ -326,11 +362,11 @@ contains
           k = offsets(j + 1) + 1
           et = int(conn(k), cgenum_t)
           np = offsets(j + 2) - k
-          if (is_3d_type(et)) then
+          if (is_cell_type(cf%cell_dim, et)) then
             if (np /= npe_of(et)) call fatal("CGNS: inconsistent MIXED element size")
             call push_cell(int(e1 + j, ENTIER), gmsh_kind_of(et), &
               int(conn(k + 1:k + np), ENTIER))
-          else if (.not. (is_2d_type(et) .or. is_ignored_type(et))) then
+          else if (.not. (is_face_type(cf%cell_dim, et) .or. is_ignored_type(et))) then
             call fatal("CGNS: unsupported element type inside a MIXED section")
           end if
         end do
@@ -408,7 +444,7 @@ contains
       e2 = cf%sec(s)%istart + (b - cf%sec(s)%face_off - 1)
       et = cf%sec(s)%etype
 
-      if (is_2d_type(et)) then
+      if (is_face_type(cf%cell_dim, et)) then
         npe = npe_of(et)
         call read_fixed_range(cf, s, e1, e2, npe, conn)
         do j = 0, e2 - e1
@@ -425,7 +461,7 @@ contains
           k = offsets(j + 1) + 1
           et = int(conn(k), cgenum_t)
           np = offsets(j + 2) - k
-          if (is_2d_type(et)) then
+          if (is_face_type(cf%cell_dim, et)) then
             call push_face(int(conn(k + 1:k + np), ENTIER))
           else
             call push_face([integer(kind=ENTIER) ::])
@@ -466,10 +502,11 @@ contains
 
     n = int(max(last - first + 1, 0_ENTIER_D))
     allocate (xyz(3, n), buf(max(n, 1)))
+    xyz = 0.0_DOUBLE
     if (n == 0) return
     r1 = int(first, CGSIZE_T)
     r2 = int(last, CGSIZE_T)
-    do i = 1, 3
+    do i = 1, cf%n_coords
       call cg_coord_read_f(cf%fn, cf%base, cf%zone, trim(cf%coord_name(i)), RealDouble, &
         r1, r2, buf, ier)
       call cg_check(ier, "cg_coord_read "//trim(cf%coord_name(i)))
@@ -566,8 +603,9 @@ contains
 
       if (loc == Vertex) then
         call fatal("CGNS: BC '"//trim(boconame)//"' is given at Vertex location; "// &
-          "only face-element BCs (FaceCenter/CellCenter on 2D elements) are supported")
-      else if (loc /= FaceCenter .and. loc /= CellCenter) then
+          "only face-element BCs (FaceCenter/CellCenter/EdgeCenter on face elements) are supported")
+      else if (loc /= FaceCenter .and. loc /= CellCenter .and. &
+          .not. (cf%cell_dim == 2 .and. loc == EdgeCenter)) then
         call fatal("CGNS: BC '"//trim(boconame)//"' has an unsupported GridLocation")
       end if
 

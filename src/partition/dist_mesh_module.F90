@@ -1,6 +1,5 @@
 ! Distributed mesh setup from CGNS: block read, ParMETIS partition, migration,
 ! node-directory ghost layers and BC matching; output identical to read_mesh_msh_4.
-! Env: SUBFV_PARTITIONER=parmetis|block, SUBFV_GHOST_LAYERS=n (default 1).
 module dist_mesh_module
   use mpi
   use precision_module
@@ -154,8 +153,17 @@ contains
       1, 3, 2, 0, 4, 5, 6, 0, 1, 2, 5, 4, 2, 3, 6, 5, 1, 4, 6, 3], [4, 5])
     integer(kind=ENTIER), dimension(4, 5), parameter :: pyr = reshape([ &
       1, 4, 3, 2, 1, 2, 5, 0, 2, 3, 5, 0, 3, 4, 5, 0, 1, 5, 4, 0], [4, 5])
+    ! 2D cells: faces are the edges, in the cell's own vertex order
+    integer(kind=ENTIER), dimension(4, 3), parameter :: tri = reshape([ &
+      1, 2, 0, 0, 2, 3, 0, 0, 3, 1, 0, 0], [4, 3])
+    integer(kind=ENTIER), dimension(4, 4), parameter :: qua = reshape([ &
+      1, 2, 0, 0, 2, 3, 0, 0, 3, 4, 0, 0, 4, 1, 0, 0], [4, 4])
 
     select case (kind)
+    case (2)
+      call fill(tri)
+    case (3)
+      call fill(qua)
     case (4)
       call fill(tet)
     case (5)
@@ -450,7 +458,7 @@ contains
 
   ! =====================================================================
   subroutine read_mesh_cgns_dist(mesh, meshfile_path, meshfile, n_bc, bc_name, me, &
-      num_procs, mpi_send_recv)
+      num_procs, mpi_send_recv, n_layers)
     type(mesh_type), intent(inout) :: mesh
     character(len=255), intent(in) :: meshfile, meshfile_path
     integer(kind=ENTIER), intent(in) :: n_bc, me, num_procs
@@ -459,15 +467,14 @@ contains
 
     type(cgns_mesh_file_type) :: cf
     integer(kind=ENTIER_D), dimension(0:num_procs) :: node_starts, vol_starts, face_starts
-    integer(kind=ENTIER) :: n_raw, i, j, k, f, nv, pos, mpi_ierr, n_layers, layer
+    integer(kind=ENTIER), intent(in) :: n_layers
+    integer(kind=ENTIER) :: n_raw, i, j, k, f, nv, pos, mpi_ierr, layer
     integer(kind=ENTIER), dimension(:), allocatable :: raw_gid, raw_kind, raw_ptr, raw_dat
     integer(kind=ENTIER), dimension(:), allocatable :: fs_ptr, fs_dat
     real(kind=DOUBLE), dimension(:, :), allocatable :: node_xyz, held_xyz
     type(cell_store_type) :: loaded, held
     integer(kind=ENTIER), dimension(:), allocatable :: rec, part, ghost_src, held_nodes
     integer(kind=ENTIER) :: n_owned, edgecut
-    character(len=64) :: partitioner, env
-    integer(kind=ENTIER) :: env_len, env_stat
     ! send pairs accumulated over layers: (dest rank, owned cell index)
     integer(kind=ENTIER), dimension(:), allocatable :: sp_dest, sp_cell
     integer(kind=ENTIER) :: n_sp
@@ -477,23 +484,7 @@ contains
 
     t0 = MPI_WTIME()
 
-    ! ---------------- options ----------------
-#ifdef SUBFV_HAVE_PARMETIS
-    partitioner = "parmetis"
-#else
-    partitioner = "block"
-#endif
-    call get_environment_variable("SUBFV_PARTITIONER", env, env_len, env_stat)
-    if (env_stat == 0 .and. env_len > 0) partitioner = trim(env)
-    n_layers = 1
-    call get_environment_variable("SUBFV_GHOST_LAYERS", env, env_len, env_stat)
-    if (env_stat == 0 .and. env_len > 0) read (env, *) n_layers
-    if (n_layers < 1) call fatal("SUBFV_GHOST_LAYERS must be >= 1")
-#ifndef SUBFV_HAVE_PARMETIS
-    if (trim(partitioner) == "parmetis") call fatal("subfv built without ParMETIS")
-#endif
-    if (trim(partitioner) /= "parmetis" .and. trim(partitioner) /= "block") &
-      call fatal("SUBFV_PARTITIONER must be 'parmetis' or 'block'")
+    if (n_layers < 1) call fatal("part_ghost_layers must be >= 1")
 
     ! ---------------- 1. block reads ----------------
     call cgns_open_mesh(trim(adjustl(meshfile_path))//trim(adjustl(meshfile)), cf)
@@ -634,7 +625,7 @@ contains
       nloc = loaded%n
       allocate (part(max(nloc, 1)))
       edgecut = -1
-      if (num_procs == 1 .or. trim(partitioner) == "block") then
+      if (num_procs == 1) then
         part(1:nloc) = me
         return
       end if
@@ -661,24 +652,78 @@ contains
         eptr(c + 1) = k
       end do
 
-#ifdef SUBFV_HAVE_PARMETIS
-      ! ncommonnodes = 3: two 3D cells are dual-graph neighbours when they
-      ! share a face (any face has >= 3 nodes), not merely an edge.
+      ! ncommonnodes = 3 (2 in 2D): two cells are dual-graph neighbours when they
+      ! share a face (>= 3 nodes, an edge in 2D), not merely an edge (a node in 2D).
       block
-        use iso_c_binding, only: c_null_ptr, c_float
+        use iso_c_binding, only: c_null_ptr, c_float, c_loc, c_ptr
         real(c_float), dimension(num_procs) :: tpwgts
         real(c_float), dimension(1) :: ubvec
         integer(c_int), dimension(3) :: options
+        integer(c_int), dimension(:), allocatable, target :: wgt
+        integer(kind=ENTIER), dimension(:), allocatable :: ncell_at
+        type(c_ptr) :: pw
+        integer(c_int) :: wflag
         tpwgts = 1.0_c_float/real(num_procs, c_float)
         ubvec = 1.05_c_float
         options = 0
-        stat = parmetis_v3_partmeshkway(elmdist, eptr, eind, c_null_ptr, 0, 0, 1, 3, num_procs, &
+        ! poids ~ cout des systemes nodaux de diffusion (nsen^2 par sommet)
+        pw = c_null_ptr; wflag = 0
+        if (part_weight_nodal) then
+          allocate (ncell_at(cf%n_nodes), wgt(max(nloc, 1))); ncell_at = 0
+          do k = 1, eptr(nloc + 1)
+            ncell_at(eind(k) + 1) = ncell_at(eind(k) + 1) + 1
+          end do
+          call MPI_ALLREDUCE(MPI_IN_PLACE, ncell_at, int(cf%n_nodes), MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+          do c = 1, nloc
+            wgt(c) = 1 + sum(ncell_at(eind(eptr(c) + 1:eptr(c + 1)) + 1)**2)/64
+          end do
+          pw = c_loc(wgt); wflag = 2
+        end if
+        ! Variante Euler NON ACTIVEE (a activer en decommentant et en retirant le bloc ci-dessus, avec ubvec = 1.01) :
+        ! cout mesure sur Curta (16/12) 1 par maille + 2 par sommet ; change le decoupage, donc la reprise classique.
+        !! poids ~ cout nodal : diffusion, systemes en nsen^2 par sommet ; Euler, flux en nsen par sommet
+        !allocate (ncell_at(cf%n_nodes), wgt(max(nloc, 1))); ncell_at = 0
+        !do k = 1, eptr(nloc + 1)
+        !  ncell_at(eind(k) + 1) = ncell_at(eind(k) + 1) + 1
+        !end do
+        !call MPI_ALLREDUCE(MPI_IN_PLACE, ncell_at, int(cf%n_nodes), MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+        !if (part_weight_nodal) then
+        !  do c = 1, nloc
+        !    wgt(c) = 1 + sum(ncell_at(eind(eptr(c) + 1:eptr(c + 1)) + 1)**2)/64
+        !  end do
+        !else
+        !  ! Euler, cout mesure (Curta 16/12) : 1 par maille + 2 par sommet, partage entre ses m mailles
+        !  block
+        !    real(kind=8), dimension(:), allocatable :: cost
+        !    real(kind=8) :: ctot, kw, acc
+        !    allocate (cost(max(nloc, 1)))
+        !    do c = 1, nloc
+        !      cost(c) = 1.0d0 + 2.0d0*sum(1.0d0/real(ncell_at(eind(eptr(c) + 1:eptr(c + 1)) + 1), 8))
+        !    end do
+        !    ctot = sum(cost(1:nloc))
+        !    call MPI_ALLREDUCE(MPI_IN_PLACE, ctot, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+        !    kw = max(1.0d0, min(1000.0d0, aint(2.0d0**30/ctot)))
+        !    acc = 0.0d0  ! report de l arrondi d une maille a la suivante : sommes conservees
+        !    do c = 1, nloc
+        !      acc = acc + kw*cost(c)
+        !      wgt(c) = max(1, nint(acc))
+        !      acc = acc - wgt(c)
+        !    end do
+        !  end block
+        !end if
+        !! ParMETIS somme les poids en idx_t 32 bits : total ramene sous 2**30 (seules les proportions comptent)
+        !block
+        !  integer(kind=8) :: wtot, fac
+        !  wtot = sum(int(wgt(1:nloc), 8))
+        !  call MPI_ALLREDUCE(MPI_IN_PLACE, wtot, 1, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+        !  fac = (wtot + 2_8**30 - 1)/2_8**30
+        !  if (fac > 1) wgt(1:nloc) = int(max(1_8, int(wgt(1:nloc), 8)/fac))
+        !end block
+        !pw = c_loc(wgt); wflag = 2
+        stat = parmetis_v3_partmeshkway(elmdist, eptr, eind, pw, wflag, 0, 1, cf%cell_dim, num_procs, &
           tpwgts, ubvec, options, edgecut, part, MPI_COMM_WORLD)
       end block
       if (stat /= 1) call fatal("ParMETIS_V3_PartMeshKway failed")  ! METIS_OK = 1
-#else
-      stat = 0
-#endif
     end subroutine partition_cells
 
     subroutine migrate()
@@ -1081,7 +1126,7 @@ contains
       end do
       do t = 1, n_pairs
         nv = fptr(t + 1) - fptr(t)
-        if (nv < 3) call fatal("CGNS: a BC element is not a polygon face")
+        if (nv < cf%cell_dim) call fatal("CGNS: a BC element is not a face of the cells")
         dest = block_owner(int(minval(fdat(fptr(t):fptr(t + 1) - 1)), ENTIER_D), num_procs, node_starts)
         scount(dest) = scount(dest) + 3 + nv
       end do
@@ -1303,8 +1348,8 @@ contains
       call MPI_REDUCE(loc, gmax, 4, MPI_INTEGER, MPI_MAX, 0, MPI_COMM_WORLD, mpi_ierr)
       call MPI_REDUCE(n_owned, gsum, 1, MPI_INTEGER, MPI_SUM, 0, MPI_COMM_WORLD, mpi_ierr)
       if (me == 0) then
-        print '(a,i0,a,i0,a,a,a,i0,a)', " [cgns] ", gsum, " cells, ", cf%n_nodes, " nodes, partitioner ", &
-          trim(partitioner), ", ", n_layers, " ghost layer(s)"
+        print '(a,i0,a,i0,a,i0,a)', " [cgns] ", gsum, " cells, ", cf%n_nodes, " nodes, ParMETIS, ", &
+          n_layers, " ghost layer(s)"
         if (edgecut >= 0) print '(a,i0)', " [cgns] ParMETIS edgecut: ", edgecut
         print '(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)', " [cgns] owned cells min/max ", gmin(1), "/", gmax(1), &
           ", ghosts ", gmin(2), "/", gmax(2), ", neighbours ", gmin(3), "/", gmax(3)

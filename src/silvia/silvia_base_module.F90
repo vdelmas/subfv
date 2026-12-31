@@ -168,6 +168,9 @@ module silvia_base_module
   ! cell derivatives: 'aho' (compute_next_order_derivative) or 'gg2' (silvia_derivatives_module)
   character(len=8) :: deriv_method = 'aho'
   logical :: cw_ready = .false.
+  ! subfvnssilvia: Anderson acceleration of the pseudo-time iterations (subfvns), depth and first iteration
+  logical :: use_anderson = .false.
+  integer :: aa_depth = 5, aa_start = 0
   ! >= 0: rho, p at the check points kept in [m - r (M - m), M + r (M - m)], m, M over the vertex neighbours
   real(kind=DOUBLE) :: bound_relax = -1.0_DOUBLE
   ! smooth bound, excesses summed over the points: 1 no scaling in [m, M], tanh saturation to M + r (M - m) ;
@@ -285,6 +288,7 @@ contains
       bc_type_V, bc_val_V, bc_type_T, bc_val_T, &
       n_iter_print, n_iter_write_sol, &
       order, use_aho_reconstruction, deriv_method, smooth_positivity, theta_floor, bound_relax, bound_smooth, &
+      use_anderson, aa_depth, aa_start, &
       second_order, method, &
       scheme, subface_quadrature, exclude_bound_vert, &
       subface_quad, &
@@ -705,7 +709,7 @@ contains
   end subroutine compute_rhs
 
   subroutine subface_flux_loop(mesh, qpw, sol, prim, grad, hess, grad_p, hess_p, rhs, sum_lambda, t)
-    use ns_euler_rs_module, only: compute_lambdas_and_solve_nodal_ener_xq, multi_point_ener
+    use ns_euler_rs_module, only: compute_lambdas_and_solve_nodal_ener_xq, multi_point_ener_silvia
 
     implicit none
 
@@ -889,7 +893,7 @@ contains
             else if (ir < 0) then
               if (bc_euler_id(-ir) == BC_EULER_WALL) vn_nodal = 0.0_DOUBLE
             end if
-            call multi_point_ener(sol_w_l(:, j), sol_w_r(:, j), norm, lr_flux, vn_nodal, e_node_q, &
+            call multi_point_ener_silvia(sol_w_l(:, j), sol_w_r(:, j), norm, lr_flux, vn_nodal, e_node_q, &
               lambda_l(j), lambda_r(j), sl, sr)
             ! lr_flux is per unit area; lr_flux(:, 2) is already the right cell's
             ! outgoing flux (multi_point negates it)
@@ -1062,7 +1066,7 @@ contains
   end subroutine compute_right_state
 
   subroutine face_flux_loop(mesh, qpw, sol, prim, grad, hess, grad_p, hess_p, rhs, sum_lambda, t)
-    use ns_euler_rs_module, only: compute_lambdas_and_solve_nodal_ener_xq, multi_point_ener
+    use ns_euler_rs_module, only: compute_lambdas_and_solve_nodal_ener_xq, multi_point_ener_silvia
     type(mesh_type), intent(in) :: mesh
     real(kind=DOUBLE), dimension(:, :, :), intent(in) :: qpw
     real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in)  :: sol, prim
@@ -1407,7 +1411,7 @@ contains
           else if (ir < 0) then
             if (bc_euler_id(-ir) == BC_EULER_WALL) vn = 0.0_DOUBLE
           end if
-          call multi_point_ener(wL,wR,norm,lr_flux,vn,nodal_e(k,iface), &
+          call multi_point_ener_silvia(wL,wR,norm,lr_flux,vn,nodal_e(k,iface), &
             nodal_lam_l(k,iface),nodal_lam_r(k,iface),sl,sr)
           rhs(:, il) = rhs(:, il) - face_weight*lr_flux(:,1)
           sum_lambda(il) = sum_lambda(il) + max(0.0_DOUBLE,-sl)*face_weight
@@ -1448,7 +1452,7 @@ contains
           else if (ir < 0) then
             if (bc_euler_id(-ir) == BC_EULER_WALL) vn = 0.0_DOUBLE
           end if
-          call multi_point_ener(wL,wR,norm,lr_flux,vn,nodal_e(q,iface), &
+          call multi_point_ener_silvia(wL,wR,norm,lr_flux,vn,nodal_e(q,iface), &
             nodal_lam_l(q,iface),nodal_lam_r(q,iface),sl,sr)
         else
           call three_wave(wL, wR, norm, lr_flux, sl, sr)

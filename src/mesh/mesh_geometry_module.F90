@@ -2,6 +2,7 @@ module mesh_geometry_module
   use precision_module
   use mesh_module
   use mpi_module
+  use mesh2d_geometry_module, only: mesh_is_2d, compute_geometry_mesh_2d, check_mesh_2d
   implicit none
 
   private
@@ -12,6 +13,11 @@ module mesh_geometry_module
   public :: project_sol
   public :: project_sol_box
   public :: mpi_project_sol_box
+  public :: elem_length
+
+  ! Geometrie GCL-exacte sur faces gauches : normales de coin = dV/dx_p et
+  ! volume en eventail depuis la moyenne des sommets. Voir test/lagrange_sedov_3d_hex.
+  logical, public :: geom_nonplanar = .false.
 contains
   subroutine compute_geometry_mesh(mesh, use_sub_entities, b2d, me, num_procs, do_check)
     implicit none
@@ -27,6 +33,13 @@ contains
     do_check_ = .true.
     if (present(do_check)) do_check_ = do_check
 
+    ! native 2D mesh (faces are edges): planimetric geometry, b2d not needed
+    if (mesh_is_2d(mesh)) then
+      call compute_geometry_mesh_2d(mesh, use_sub_entities)
+      if (do_check_) call check_mesh_2d_or_stop(mesh, use_sub_entities, me, num_procs)
+      return
+    end if
+
     do i=1, mesh%n_faces
       mesh%face(i)%coord = compute_face_centroid(mesh, i)
     end do
@@ -36,7 +49,11 @@ contains
     end do
 
     do i=1, mesh%n_sub_faces
-      mesh%sub_face(i)%norm = compute_subface_norm(mesh, i)
+      if (geom_nonplanar) then
+        mesh%sub_face(i)%norm = compute_subface_norm_nonplanar(mesh, i)
+      else
+        mesh%sub_face(i)%norm = compute_subface_norm(mesh, i)
+      end if
       mesh%sub_face(i)%area = norm2(mesh%sub_face(i)%norm)
       mesh%sub_face(i)%norm = mesh%sub_face(i)%norm / mesh%sub_face(i)%area
     end do
@@ -48,7 +65,11 @@ contains
     end do
 
     do i=1, mesh%n_sub_elems
-      mesh%sub_elem(i)%volume = compute_subelem_volume(mesh, i)
+      if (geom_nonplanar) then
+        mesh%sub_elem(i)%volume = compute_subelem_volume_nonplanar(mesh, i)
+      else
+        mesh%sub_elem(i)%volume = compute_subelem_volume(mesh, i)
+      end if
     end do
 
     do i=1, mesh%n_elems
@@ -178,6 +199,54 @@ contains
     end do
   end function compute_subelem_volume
 
+  pure function compute_subelem_volume_nonplanar(mesh, i) result(vol)
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: i
+    real(kind=DOUBLE) :: vol
+
+    integer(kind=ENTIER) :: j, k, kp, km, idvp, idv, idvm
+    integer(kind=ENTIER) :: id_sub_face, id_vert, id_face, id_elem
+    real(kind=DOUBLE), dimension(3) :: cf, cp, cpm, cpp, ce
+
+    id_elem = mesh%sub_elem(i)%mesh_elem
+    ce = mesh%elem(id_elem)%coord
+
+    vol = 0.0_DOUBLE
+    do j=1, mesh%sub_elem(i)%n_sub_faces
+      id_sub_face = mesh%sub_elem(i)%sub_face(j)
+      id_vert = mesh%sub_face(id_sub_face)%mesh_vert
+      id_face = mesh%sub_face(id_sub_face)%mesh_face
+
+      cf = compute_face_cgeom(mesh, id_face)
+      do k=1, mesh%face(id_face)%n_vert
+        idv = mesh%face(id_face)%vert(k)
+        if( idv == id_vert ) then
+          kp = 1+mod((k-1)+1, mesh%face(id_face)%n_vert)
+          km = 1+mod((k-1)-1+mesh%face(id_face)%n_vert,&
+            mesh%face(id_face)%n_vert)
+          exit
+        end if
+      end do
+      idvp = mesh%face(id_face)%vert(kp)
+      idvm = mesh%face(id_face)%vert(km)
+      cp = mesh%vert(idv)%coord
+      cpm = 0.5_DOUBLE*(mesh%vert(idvm)%coord+cp)
+      cpp = 0.5_DOUBLE*(mesh%vert(idvp)%coord+cp)
+
+      if( mesh%face(id_face)%left_neigh == id_elem ) then
+        vol = vol &
+          + (dot_product(cross_product(cpm-cf, cp-cf), cf-ce))/6.0_DOUBLE&
+          + (dot_product(cross_product(cp-cf, cpp-cf), cf-ce))/6.0_DOUBLE
+      else
+        vol = vol &
+          + (dot_product(cross_product(cpp-cf, cp-cf), cf-ce))/6.0_DOUBLE&
+          + (dot_product(cross_product(cp-cf, cpm-cf), cf-ce))/6.0_DOUBLE
+      end if
+    end do
+  end function compute_subelem_volume_nonplanar
+
   pure function compute_face_norm(mesh, i) result(norm)
     implicit none
 
@@ -190,7 +259,11 @@ contains
     norm = 0.0_DOUBLE
     do j=1, mesh%face(i)%n_sub_faces
       id_sub_face = mesh%face(i)%sub_face(j)
-      norm = norm + compute_subface_norm(mesh, id_sub_face)
+      if (geom_nonplanar) then
+        norm = norm + compute_subface_norm_nonplanar(mesh, id_sub_face)
+      else
+        norm = norm + compute_subface_norm(mesh, id_sub_face)
+      end if
     end do
   end function compute_face_norm
 
@@ -274,6 +347,43 @@ contains
       + cross_product(cp-cf, cpp-cf))
   end function compute_subface_norm
 
+  pure function compute_subface_norm_nonplanar(mesh, i) result(norm)
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: i
+    real(kind=DOUBLE), dimension(3) :: norm
+
+    integer(kind=ENTIER) :: id_face, id_vert, n
+    integer(kind=ENTIER) :: j, jp, jm, idvp, k, idvm
+
+    real(kind=DOUBLE), dimension(3) :: cpm, cp, cpp, cf, sf
+
+    id_vert = mesh%sub_face(i)%mesh_vert
+    id_face = mesh%sub_face(i)%mesh_face
+    n = mesh%face(id_face)%n_vert
+    cf = compute_face_cgeom(mesh, id_face)
+
+    sf = 0.0_DOUBLE
+    do j=1, n
+      jp = 1+mod(j, n)
+      sf = sf + cross_product(mesh%vert(mesh%face(id_face)%vert(j))%coord-cf, &
+        mesh%vert(mesh%face(id_face)%vert(jp))%coord-cf)
+      if( mesh%face(id_face)%vert(j) == id_vert ) k = j
+    end do
+
+    jp = 1+mod(k, n)
+    jm = 1+mod(k-2+n, n)
+    idvp = mesh%face(id_face)%vert(jp)
+    idvm = mesh%face(id_face)%vert(jm)
+    cp = mesh%vert(id_vert)%coord
+    cpm = mesh%vert(idvm)%coord
+    cpp = mesh%vert(idvp)%coord
+
+    norm = (cross_product(cpm-cf, cp-cf) + cross_product(cp-cf, cpp-cf) &
+      + sf/real(n, DOUBLE))/6.0_DOUBLE
+  end function compute_subface_norm_nonplanar
+
   subroutine compute_vert_volume(mesh)
     implicit none
 
@@ -299,10 +409,13 @@ contains
     logical :: ok
 
     integer(kind=ENTIER) :: j, id_face
-    real(kind=DOUBLE) :: vol
+    real(kind=DOUBLE) :: vol, vol_abs, t, area_tot, diam
     real(kind=DOUBLE), dimension(3) :: norm
 
     vol = 0.0_DOUBLE
+    vol_abs = 0.0_DOUBLE
+    area_tot = 0.0_DOUBLE
+    diam = 0.0_DOUBLE
     do j=1, mesh%elem(i)%n_faces
       id_face = mesh%elem(i)%face(j)
       if( mesh%face(id_face)%left_neigh == i ) then
@@ -310,18 +423,18 @@ contains
       else
         norm = -mesh%face(id_face)%norm
       end if
-      ! The divergence-theorem volume is invariant to a constant coordinate
-      ! shift for a closed cell. Referencing face centroids to the cell
-      ! centroid avoids cancellation when global coordinates are large
-      ! compared with the cell size.
-      vol = vol + dot_product(mesh%face(id_face)%coord - mesh%elem(i)%coord, &
-        mesh%face(id_face)%area*norm)
+      t = dot_product(mesh%face(id_face)%coord, mesh%face(id_face)%area*norm)
+      vol = vol + t
+      vol_abs = vol_abs + abs(t)
+      area_tot = area_tot + mesh%face(id_face)%area
+      diam = max(diam, 2.0_DOUBLE*norm2(mesh%face(id_face)%coord - mesh%elem(i)%coord))
     end do
     vol = vol / 3.0_DOUBLE
 
-    ok = abs(mesh%elem(i)%volume - vol) < 1e-12_DOUBLE
+    ! tolerance relative : annulation sum|c_f.n_f A_f| + diametre*aire (arrondi des mailles tres etirees)
+    ok = abs(mesh%elem(i)%volume - vol) < 1e-12_DOUBLE*(vol_abs/3.0_DOUBLE + diam*area_tot)
     if( .not. ok ) print*, "check_mesh_elem_volume", &
-      abs(mesh%elem(i)%volume - vol)
+      abs(mesh%elem(i)%volume - vol), mesh%elem(i)%volume, mesh%elem(i)%coord
   end function check_mesh_elem_volume
 
   function check_mesh_elem_closed(mesh, i) result(ok)
@@ -332,9 +445,11 @@ contains
     logical :: ok
 
     integer(kind=ENTIER) :: j, id_face
+    real(kind=DOUBLE) :: area_tot
     real(kind=DOUBLE), dimension(3) :: norm, norm_tot
 
     norm_tot = 0.0_DOUBLE
+    area_tot = 0.0_DOUBLE
     do j=1, mesh%elem(i)%n_faces
       id_face = mesh%elem(i)%face(j)
       if( mesh%face(id_face)%left_neigh == i ) then
@@ -343,9 +458,11 @@ contains
         norm = -mesh%face(id_face)%norm
       end if
       norm_tot = norm_tot + mesh%face(id_face)%area * norm
+      area_tot = area_tot + mesh%face(id_face)%area
     end do
 
-    ok = norm2(norm_tot) < 1e-12_DOUBLE
+    ! tolerance relative a l aire totale de la maille
+    ok = norm2(norm_tot) < 1e-12_DOUBLE*area_tot
     if( .not. ok ) print*, "check_mesh_elem_closed", &
       norm2(norm_tot)
   end function check_mesh_elem_closed
@@ -358,9 +475,11 @@ contains
     logical :: ok
 
     integer(kind=ENTIER) :: j, id_face, k, id_sub_face
+    real(kind=DOUBLE) :: area_tot
     real(kind=DOUBLE), dimension(3) :: norm, norm_tot
 
     norm_tot = 0.0_DOUBLE
+    area_tot = 0.0_DOUBLE
     do j=1, mesh%elem(i)%n_faces
       id_face = mesh%elem(i)%face(j)
       do k=1, mesh%face(id_face)%n_sub_faces
@@ -371,13 +490,45 @@ contains
           norm = -mesh%sub_face(id_sub_face)%norm
         end if
         norm_tot = norm_tot + mesh%sub_face(id_sub_face)%area * norm
+        area_tot = area_tot + mesh%sub_face(id_sub_face)%area
       end do
     end do
 
-    ok = norm2(norm_tot) < 1e-12_DOUBLE
+    ! tolerance relative a l aire totale des sous-faces
+    ok = norm2(norm_tot) < 1e-12_DOUBLE*area_tot
     if( .not. ok ) print*, "check_mesh_elem_subface_closed", &
       norm2(norm_tot)
   end function check_mesh_elem_subface_closed
+
+  ! Local cell length |K| / |dK| (volume over boundary area, area over perimeter in 2D):
+  ! the same formula in 2D and 3D, the length of the CFL bound.
+  pure real(kind=DOUBLE) function elem_length(mesh, i)
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: i
+    integer(kind=ENTIER) :: j
+    real(kind=DOUBLE) :: boundary
+    boundary = 0.0_DOUBLE
+    do j = 1, mesh%elem(i)%n_faces
+      boundary = boundary + mesh%face(mesh%elem(i)%face(j))%area
+    end do
+    elem_length = mesh%elem(i)%volume/boundary
+  end function elem_length
+
+  subroutine check_mesh_2d_or_stop(mesh, use_sub_entities, me, num_procs)
+    type(mesh_type), intent(in) :: mesh
+    logical, intent(in) :: use_sub_entities
+    integer(kind=ENTIER), optional, intent(in) :: me, num_procs
+    integer(kind=ENTIER) :: me_, num_procs_
+
+    me_        = 0; if (present(me))        me_        = me
+    num_procs_ = 1; if (present(num_procs)) num_procs_ = num_procs
+    if (check_mesh_2d(mesh, use_sub_entities, me_, num_procs_, .false.) > 0) then
+      if (me_ == 0) print*, "MESH GEOMETRY IS NOT OK (2D), &
+        DO NOT TRY TO CIRCUMVENT THIS WARNING &
+        WITH ANY KIND OF HOPE THAT THE CODE WILL WORK !"
+      error stop
+    end if
+  end subroutine check_mesh_2d_or_stop
 
   subroutine check_mesh(mesh, me, num_procs)
     use mpi

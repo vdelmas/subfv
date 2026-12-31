@@ -640,6 +640,62 @@ contains
     call dgetri(n, A, n, ipiv, work, n, info)
   end subroutine inv_lapack
 
+  ! C = At A^-1 Bm et cv = At A^-1 bv par LU (sans inverse) ; sortie : Bm <- A^-1 Bm, bv <- A^-1 bv
+  subroutine schur_lu_blas(At, A, Bm, bv, C, cv, m, n, k)
+    implicit none
+    integer(kind=ENTIER), intent(in) :: m, n, k
+    real(kind=DOUBLE), dimension(m, n), intent(in) :: At
+    real(kind=DOUBLE), dimension(n, n), intent(inout) :: A
+    real(kind=DOUBLE), dimension(n, k), intent(inout) :: Bm
+    real(kind=DOUBLE), dimension(n), intent(inout) :: bv
+    real(kind=DOUBLE), dimension(m, k), intent(out) :: C
+    real(kind=DOUBLE), dimension(m), intent(out) :: cv
+    integer(kind=ENTIER) :: info
+    integer(kind=ENTIER), dimension(n) :: ipiv
+
+    call dgetrf(n, n, A, n, ipiv, info)
+    call dgetrs('N', n, k, A, n, ipiv, Bm, n, info)
+    call dgetrs('N', n, 1, A, n, ipiv, bv, n, info)
+    call dgemm('N', 'N', m, k, n, 1.0_DOUBLE, At, m, Bm, n, 0.0_DOUBLE, C, m)
+    call dgemv('N', m, n, 1.0_DOUBLE, At, m, bv, 1, 0.0_DOUBLE, cv, 1)
+  end subroutine schur_lu_blas
+
+  ! A = L L^T symetrique definie positive : C = Bm^T A^-1 Bm (dsyrk) et cv = Bm^T A^-1 bv ;
+  ! sortie : A <- L, Bm <- L^-1 Bm, bv <- L^-1 bv (finir un A^-1 avec chol_lt_solve_blas)
+  subroutine schur_sym_blas(A, Bm, bv, C, cv, n, k)
+    implicit none
+    integer(kind=ENTIER), intent(in) :: n, k
+    real(kind=DOUBLE), dimension(n, n), intent(inout) :: A
+    real(kind=DOUBLE), dimension(n, k), intent(inout) :: Bm
+    real(kind=DOUBLE), dimension(n), intent(inout) :: bv
+    real(kind=DOUBLE), dimension(k, k), intent(out) :: C
+    real(kind=DOUBLE), dimension(k), intent(out) :: cv
+    integer(kind=ENTIER) :: info, j
+
+    call dpotrf('L', n, A, n, info)
+    if (info /= 0) then
+      print *, "schur_sym_blas: matrice non definie positive, dpotrf info =", info
+      error stop
+    end if
+    call dtrsm('L', 'L', 'N', 'N', n, k, 1.0_DOUBLE, A, n, Bm, n)
+    call dtrsv('L', 'N', 'N', n, A, n, bv, 1)
+    call dsyrk('L', 'T', k, n, 1.0_DOUBLE, Bm, n, 0.0_DOUBLE, C, k)
+    do j = 2, k
+      C(1:j - 1, j) = C(j, 1:j - 1)
+    end do
+    call dgemv('T', n, k, 1.0_DOUBLE, Bm, n, bv, 1, 0.0_DOUBLE, cv, 1)
+  end subroutine schur_sym_blas
+
+  ! x <- L^-T x, L facteur de Cholesky (triangle inferieur) laisse par schur_sym_blas
+  subroutine chol_lt_solve_blas(n, A, x)
+    implicit none
+    integer(kind=ENTIER), intent(in) :: n
+    real(kind=DOUBLE), dimension(n, n), intent(in) :: A
+    real(kind=DOUBLE), dimension(n), intent(inout) :: x
+
+    call dtrsv('L', 'T', 'N', n, A, n, x, 1)
+  end subroutine chol_lt_solve_blas
+
   subroutine lu_solve_inplace_lapack(n, A, x, b)
     implicit none
     integer(kind=ENTIER), intent(in) :: n

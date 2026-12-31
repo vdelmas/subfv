@@ -974,8 +974,11 @@ contains
     integer(kind=ENTIER), dimension(:), allocatable :: fyl, fyr
     integer(kind=ENTIER) :: nzl, nzr
     integer(kind=ENTIER), dimension(:), allocatable :: fzl, fzr
+    integer(kind=ENTIER), dimension(3) :: n_unm
+    real(kind=DOUBLE) :: d, dmin, d_unm
 
-    real(kind=DOUBLE), parameter :: tol=1e-12_DOUBLE
+    ! 1e-12 left gmsh transfinite faces (centres off by 2.6e-12) unmatched, silently kept as boundary faces
+    real(kind=DOUBLE), parameter :: tol=1e-6_DOUBLE
     real(kind=DOUBLE), parameter :: xl=-0.5_DOUBLE, xr=0.5_DOUBLE
     real(kind=DOUBLE), parameter :: yl=-0.5_DOUBLE, yr=0.5_DOUBLE
     real(kind=DOUBLE), parameter :: zl=-0.5_DOUBLE, zr=0.5_DOUBLE
@@ -1021,38 +1024,62 @@ contains
       end if
     end do
 
+    n_unm = 0; d_unm = 0.0_DOUBLE
     do i=1, nxl
+      dmin = huge(1.0_DOUBLE)
       do j=1, nxr
         ii = fxl(i); jj = fxr(j)
-        if( sqrt((mesh%face(ii)%coord(2)-mesh%face(jj)%coord(2))**2 &
-          + (mesh%face(ii)%coord(3)-mesh%face(jj)%coord(3))**2) < tol ) then
+        d = sqrt((mesh%face(ii)%coord(2)-mesh%face(jj)%coord(2))**2 &
+          + (mesh%face(ii)%coord(3)-mesh%face(jj)%coord(3))**2)
+        dmin = min(dmin, d)
+        if( d < tol ) then
           mesh%face(ii)%right_neigh = mesh%face(jj)%left_neigh
           mesh%face(jj)%right_neigh = mesh%face(ii)%left_neigh
         end if
       end do
+      if( dmin >= tol ) then
+        n_unm(1) = n_unm(1) + 1; d_unm = max(d_unm, dmin)
+      end if
     end do
 
     do i=1, nyl
+      dmin = huge(1.0_DOUBLE)
       do j=1, nyr
         ii = fyl(i); jj = fyr(j)
-        if( sqrt((mesh%face(ii)%coord(1)-mesh%face(jj)%coord(1))**2 &
-          + (mesh%face(ii)%coord(3)-mesh%face(jj)%coord(3))**2) < tol ) then
+        d = sqrt((mesh%face(ii)%coord(1)-mesh%face(jj)%coord(1))**2 &
+          + (mesh%face(ii)%coord(3)-mesh%face(jj)%coord(3))**2)
+        dmin = min(dmin, d)
+        if( d < tol ) then
           mesh%face(ii)%right_neigh = mesh%face(jj)%left_neigh
           mesh%face(jj)%right_neigh = mesh%face(ii)%left_neigh
         end if
       end do
+      if( dmin >= tol ) then
+        n_unm(2) = n_unm(2) + 1; d_unm = max(d_unm, dmin)
+      end if
     end do
 
     do i=1, nzl
+      dmin = huge(1.0_DOUBLE)
       do j=1, nzr
         ii = fzl(i); jj = fzr(j)
-        if( sqrt((mesh%face(ii)%coord(1)-mesh%face(jj)%coord(1))**2 &
-          + (mesh%face(ii)%coord(2)-mesh%face(jj)%coord(2))**2) < tol ) then
+        d = sqrt((mesh%face(ii)%coord(1)-mesh%face(jj)%coord(1))**2 &
+          + (mesh%face(ii)%coord(2)-mesh%face(jj)%coord(2))**2)
+        dmin = min(dmin, d)
+        if( d < tol ) then
           mesh%face(ii)%right_neigh = mesh%face(jj)%left_neigh
           mesh%face(jj)%right_neigh = mesh%face(ii)%left_neigh
         end if
       end do
+      if( dmin >= tol ) then
+        n_unm(3) = n_unm(3) + 1; d_unm = max(d_unm, dmin)
+      end if
     end do
+
+    if( sum(n_unm) > 0 ) then
+      print '(a,3i8,a,es10.2,a,es10.2,a)', ' WARNING stitch_periodic_faces: unmatched faces (x,y,z) =', n_unm, &
+        ', nearest at', d_unm, ' > tol =', tol, ': kept as boundary faces (bc of the namelist)'
+    end if
 
     do i=1, mesh%n_sub_faces
       mesh%sub_face(i)%left_elem_neigh  = mesh%face(mesh%sub_face(i)%mesh_face)%left_neigh
@@ -1071,8 +1098,11 @@ contains
     integer(kind=ENTIER) :: sfki, sfkii, sfp, nm, st, id_se, re
     integer(kind=ENTIER), dimension(:), allocatable :: tmp
     logical :: found
+    integer(kind=ENTIER), dimension(3) :: n_unm
+    real(kind=DOUBLE) :: d, dmin, d_unm
 
-    real(kind=DOUBLE), parameter :: tol=1e-12_DOUBLE
+    ! same tolerance as stitch_periodic_faces
+    real(kind=DOUBLE), parameter :: tol=1e-6_DOUBLE
     real(kind=DOUBLE), parameter :: xl=-0.5_DOUBLE, xr=0.5_DOUBLE
     real(kind=DOUBLE), parameter :: yl=-0.5_DOUBLE, yr=0.5_DOUBLE
     real(kind=DOUBLE), parameter :: zl=-0.5_DOUBLE, zr=0.5_DOUBLE
@@ -1112,36 +1142,59 @@ contains
     end do
 
     ! Process each direction: set right_sub_elem_neigh and extend sub_face_neigh
+    n_unm = 0; d_unm = 0.0_DOUBLE
     do i=1, nxl
+      dmin = huge(1.0_DOUBLE)
       do j=1, nxr
         ii = vxl(i); jj = vxr(j)
-        if( sqrt((mesh%vert(ii)%coord(2)-mesh%vert(jj)%coord(2))**2 &
-          + (mesh%vert(ii)%coord(3)-mesh%vert(jj)%coord(3))**2) < tol ) then
+        d = sqrt((mesh%vert(ii)%coord(2)-mesh%vert(jj)%coord(2))**2 &
+          + (mesh%vert(ii)%coord(3)-mesh%vert(jj)%coord(3))**2)
+        dmin = min(dmin, d)
+        if( d < tol ) then
           call process_pair(mesh, ii, jj, tmp, found, sfki, sfkii, sfp, nm, st, ki, kii, k, p, id_se, re)
           call process_pair(mesh, jj, ii, tmp, found, sfki, sfkii, sfp, nm, st, ki, kii, k, p, id_se, re)
         end if
       end do
+      if( dmin >= tol ) then
+        n_unm(1) = n_unm(1) + 1; d_unm = max(d_unm, dmin)
+      end if
     end do
     do i=1, nyl
+      dmin = huge(1.0_DOUBLE)
       do j=1, nyr
         ii = vyl(i); jj = vyr(j)
-        if( sqrt((mesh%vert(ii)%coord(1)-mesh%vert(jj)%coord(1))**2 &
-          + (mesh%vert(ii)%coord(3)-mesh%vert(jj)%coord(3))**2) < tol ) then
+        d = sqrt((mesh%vert(ii)%coord(1)-mesh%vert(jj)%coord(1))**2 &
+          + (mesh%vert(ii)%coord(3)-mesh%vert(jj)%coord(3))**2)
+        dmin = min(dmin, d)
+        if( d < tol ) then
           call process_pair(mesh, ii, jj, tmp, found, sfki, sfkii, sfp, nm, st, ki, kii, k, p, id_se, re)
           call process_pair(mesh, jj, ii, tmp, found, sfki, sfkii, sfp, nm, st, ki, kii, k, p, id_se, re)
         end if
       end do
+      if( dmin >= tol ) then
+        n_unm(2) = n_unm(2) + 1; d_unm = max(d_unm, dmin)
+      end if
     end do
     do i=1, nzl
+      dmin = huge(1.0_DOUBLE)
       do j=1, nzr
         ii = vzl(i); jj = vzr(j)
-        if( sqrt((mesh%vert(ii)%coord(1)-mesh%vert(jj)%coord(1))**2 &
-          + (mesh%vert(ii)%coord(2)-mesh%vert(jj)%coord(2))**2) < tol ) then
+        d = sqrt((mesh%vert(ii)%coord(1)-mesh%vert(jj)%coord(1))**2 &
+          + (mesh%vert(ii)%coord(2)-mesh%vert(jj)%coord(2))**2)
+        dmin = min(dmin, d)
+        if( d < tol ) then
           call process_pair(mesh, ii, jj, tmp, found, sfki, sfkii, sfp, nm, st, ki, kii, k, p, id_se, re)
           call process_pair(mesh, jj, ii, tmp, found, sfki, sfkii, sfp, nm, st, ki, kii, k, p, id_se, re)
         end if
       end do
+      if( dmin >= tol ) then
+        n_unm(3) = n_unm(3) + 1; d_unm = max(d_unm, dmin)
+      end if
     end do
+    if( sum(n_unm) > 0 ) then
+      print '(a,3i8,a,es10.2,a,es10.2,a)', ' WARNING build_periodic_stencil: unmatched nodes (x,y,z) =', n_unm, &
+        ', nearest at', d_unm, ' > tol =', tol, ': no periodic node stencil there'
+    end if
 
     ! xy-diagonal: (xl,yl,z) <-> (xr,yr,z), matched by coord(3)
     do i=1, nxl

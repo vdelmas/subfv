@@ -43,6 +43,27 @@ contains
     end if
   end subroutine sol_gresho_mach
 
+  pure subroutine add_acoustic_pulse(x, w, mach)
+    ! simple-wave acoustic pulse rho' = M cos(5 pi (x + 0.7)) on -0.8 < x < -0.6, moving to +x,
+    ! isentropic on the far-field Gresho state; added to w (primitive rho, u, v, w, p)
+    use ns_global_data_module, only: gamma, pi
+    implicit none
+    real(kind=DOUBLE), dimension(3), intent(in) :: x
+    real(kind=DOUBLE), dimension(5), intent(inout) :: w
+    real(kind=DOUBLE), intent(in) :: mach
+    real(kind=DOUBLE) :: p_inf, a_inf, rho_a, p_a, a_a
+
+    if (x(1) <= -0.8_DOUBLE .or. x(1) >= -0.6_DOUBLE) return
+    p_inf = 1.0_DOUBLE/(gamma*mach**2) - 2.0_DOUBLE + 4.0_DOUBLE*log(2.0_DOUBLE)
+    a_inf = sqrt(gamma*p_inf)
+    rho_a = 1.0_DOUBLE + mach*cos(5.0_DOUBLE*pi*(x(1) + 0.7_DOUBLE))
+    p_a = p_inf*rho_a**gamma
+    a_a = sqrt(gamma*p_a/rho_a)
+    w(1) = w(1) + rho_a - 1.0_DOUBLE
+    w(2) = w(2) + 2.0_DOUBLE/(gamma - 1.0_DOUBLE)*(a_a - a_inf)
+    w(5) = w(5) + p_a - p_inf
+  end subroutine add_acoustic_pulse
+
 
   pure subroutine sol_isentropic_vortex(coord, w, t)
     use ns_global_data_module, only:gamma, pi
@@ -103,21 +124,21 @@ contains
   end subroutine compute_error_isentropic
 
   pure subroutine sol_potential_flow_2d(x, w)
-    use ns_global_data_module, only: gamma
+    use ns_global_data_module, only: gamma, potflow_mach, potflow_r1
     implicit none
 
     real(kind=DOUBLE), dimension(3), intent(in) :: x
     real(kind=DOUBLE), dimension(5), intent(inout) :: w
 
-    real(kind=DOUBLE), parameter :: r0 = 0.5_DOUBLE, r1 = 5.5_DOUBLE
-    real(kind=DOUBLE) :: r, theta, vr, vtheta, ux, uy, vmag2
+    real(kind=DOUBLE), parameter :: r0 = 0.5_DOUBLE
+    real(kind=DOUBLE) :: r, theta, vr, vtheta, ux, uy, vmag2, r1
 
     real(kind=DOUBLE), parameter :: rhoinf = 1.4_DOUBLE
-    real(kind=DOUBLE), parameter :: mach = 1e-4
     real(kind=DOUBLE), parameter :: pinf = 1.0_DOUBLE
     real(kind=DOUBLE) :: vinf
 
-    vinf = mach*sqrt(gamma*pinf/rhoinf)
+    r1 = potflow_r1
+    vinf = potflow_mach*sqrt(gamma*pinf/rhoinf)
 
     r     = sqrt(x(1)**2 + x(2)**2)
     theta = atan2(x(2), x(1))

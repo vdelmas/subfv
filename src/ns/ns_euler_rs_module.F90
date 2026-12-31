@@ -5,6 +5,21 @@ module ns_euler_rs_module
   use ns_euler_recon_module
   implicit none
 
+  ! largest relative gap |eps*(star state) - eps*(closed form)| / eps seen by multi_point_ener
+  ! since the last print_ener_diag (ns_euler_module); checks the lambda bound's formula
+  real(kind=DOUBLE) :: ener_check_maxdiff = 0.0_DOUBLE
+  ! entropy of the multi_point_ener* star states: sides checked, sides with p*/rho*^gamma below
+  ! p/rho^gamma of their cell (relative 1e-10), and the smallest ratio (reset by print_ener_diag)
+  integer(kind=8) :: ener_ent_n = 0_8, ener_ent_neg = 0_8
+  real(kind=DOUBLE) :: ener_ent_min = 1.0_DOUBLE
+  ! set by the caller before each multi_point_ener call: only interior sub-faces enter the
+  ! entropy count (a boundary_2d z-face or a wall has v* = u = 0, rho* = rho and
+  ! eps* = eps - D^2/(2 lam^2): it would count as an entropy decrease wherever p_p /= p)
+  logical :: ener_ent_interior = .true.
+  ! last multi_point_pressure call: eps*_l, closed form_l, eps_l, eps*_r, closed form_r, eps_r,
+  ! then the work and acoustic terms of the closed form, left and right
+  real(kind=DOUBLE), dimension(10) :: mpp_diag = 0.0_DOUBLE
+
 contains
   subroutine three_wave(sol_w_l, sol_w_r, n, lr_flux, sl, sr)
     implicit none
@@ -73,6 +88,45 @@ contains
 
     lr_flux(:, 2) = -lr_flux(:, 1)
   end subroutine three_wave
+
+  ! three_wave with Dellacherie's low Mach fix (JCP 2010): p* = pbar - theta*Z*(vn_r - vn_l) in momentum and energy,
+  ! Z = lam_l lam_r/(lam_l + lam_r), theta = min(1, max(|u_l|/a_l, |u_r|/a_r)).
+  subroutine three_wave_dellacherie(sol_w_l, sol_w_r, n, lr_flux, sl, sr)
+    implicit none
+
+    real(kind=DOUBLE), dimension(5), intent(in) :: sol_w_l, sol_w_r
+    real(kind=DOUBLE), dimension(3), intent(in) :: n
+    real(kind=DOUBLE), dimension(5, 2), intent(inout) :: lr_flux
+    real(kind=DOUBLE), intent(inout) :: sl, sr
+
+    real(kind=DOUBLE) :: rhol, rhor, vn_l, vn_r, pl, pr, al, ar
+    real(kind=DOUBLE) :: lambda_l, lambda_r, z, v_et, theta, dp
+
+    call three_wave(sol_w_l, sol_w_r, n, lr_flux, sl, sr)
+
+    rhol = sol_w_l(1)
+    vn_l = dot_product(sol_w_l(2:4), n)
+    pl = sol_w_l(5)
+    al = sound_speed_w(sol_w_l)
+    rhor = sol_w_r(1)
+    vn_r = dot_product(sol_w_r(2:4), n)
+    pr = sol_w_r(5)
+    ar = sound_speed_w(sol_w_r)
+
+    ! same impedances and contact velocity as three_wave
+    lambda_l = max(al*rhol, sqrt(rhol*max(0.0_DOUBLE, pr - pl)), -rhol*(vn_r - vn_l))
+    lambda_r = max(ar*rhor, sqrt(rhor*max(0.0_DOUBLE, pl - pr)), -rhor*(vn_r - vn_l))
+    v_et = (lambda_l*vn_l + lambda_r*vn_r - (pr - pl))/(lambda_r + lambda_l)
+    z = lambda_l*lambda_r/(lambda_l + lambda_r)
+
+    theta = min(1.0_DOUBLE, max(norm2(sol_w_l(2:4))/al, norm2(sol_w_r(2:4))/ar))
+    ! pressure added back: (1 - theta) times the velocity-jump part of p*
+    dp = (1.0_DOUBLE - theta)*z*(vn_r - vn_l)
+
+    lr_flux(2:4, 1) = lr_flux(2:4, 1) + dp*n
+    lr_flux(5, 1) = lr_flux(5, 1) + dp*v_et
+    lr_flux(:, 2) = -lr_flux(:, 1)
+  end subroutine three_wave_dellacherie
 
   ! Reference:
   !   L. Tallois, "Enthalpy preserving Simple Riemann solvers for steady hypersonic flows",
@@ -546,36 +600,51 @@ contains
     lr_flux(:, 2) = -lr_flux(:, 2)
   end subroutine multi_point
 
-    subroutine multi_point_ener(sol_w_l, sol_w_r, n, lr_flux, vn_nodal, e_nodal, &
-      lambda_l, lambda_r, sl, sr)
+
+  ! Eulerian port of the Lagrangian 'vp_pp_ep' scheme in the multi_point form (Vincent's
+  ! specification): the Euler flux in each star region is
+  !     F_s* = v* U_s* + L_s*,   v* = v_p.n,   L_s* = (0, p_p n, (pv)_s*)
+  ! where p_p is the NODAL pressure and (pv)_s* the one-sided sub-face energy flux built on
+  ! the NODAL energy e_p (both computed by the caller, compute_rhs_around_vert).
+  !
+  ! What multi_point actually does, derived from its own expression: with
+  ! L_s^cl = (0, pbar_s n, pbar_s v*), pbar_l = p_l - lambda_l (v* - v_l),
+  ! pbar_r = p_r + lambda_r (v* - v_r), its two fluxes are exactly F^- = A + L_l^cl and
+  ! F^+ = A + L_r^cl, with A the advective part upwinded on the region holding xi = 0:
+  !     s_l >= 0       : A = F(U_l) - L_l      s_l < 0 <= v* : A = v* U_l*
+  !     v* < 0 < s_r   : A = v* U_r*           s_r <= 0      : A = F(U_r) - L_r
+  ! Its "non-classical" term -/+ 1/2 (pbar_r - pbar_l)(0, n, v*) is nothing but
+  ! 1/2 (L_r - L_l). Each side thus receives the upwinded advection plus ITS OWN Lagrangian
+  ! part. This routine keeps A and the star states U_s* of multi_point unchanged (they carry
+  ! normal velocity v*, as the advection v* U_s* requires) and only swaps L_s. With
+  ! p_nodal = pbar and pv_s = pbar_s v* it reproduces multi_point.
+  ! Momentum: p_p is single-valued, so the non-classical momentum term vanishes and
+  ! sum_f A p_p n = 0 at the node. Energy: (pv)_r* - (pv)_l* telescopes by definition of e_p.
+  subroutine multi_point_ener(sol_w_l, sol_w_r, n, lr_flux, vn_nodal, &
+      lambda_l, lambda_r, sl, sr, p_nodal, pv_l, pv_r)
     implicit none
 
-    real(kind=DOUBLE), intent(in) :: vn_nodal, e_nodal
+    real(kind=DOUBLE), intent(in) :: vn_nodal, p_nodal, pv_l, pv_r
     real(kind=DOUBLE), dimension(5), intent(in) :: sol_w_l, sol_w_r
     real(kind=DOUBLE), dimension(3), intent(in) :: n
-    real(kind=DOUBLE), dimension(5) :: sol_l, sol_r
     real(kind=DOUBLE), intent(inout) :: lambda_l, lambda_r
     real(kind=DOUBLE), dimension(5, 2), intent(inout) :: lr_flux
     real(kind=DOUBLE), intent(inout) :: sl, sr
 
-    real(kind=DOUBLE) :: rhol, rhor, vn_l, vn_r
-    real(kind=DOUBLE) :: pl, pr, rhol_et, rhor_et
-    real(kind=DOUBLE) :: v_et, el, er
-    real(kind=DOUBLE) :: v_bar, pl_bar, pr_bar, pvl_bar, pvr_bar
-    real(kind=DOUBLE), dimension(5) :: fl, fr
-    real(kind=DOUBLE), dimension(5) :: sol_l_et, sol_r_et
+    real(kind=DOUBLE) :: rhol, rhor, vn_l, vn_r, pl, pr
+    real(kind=DOUBLE) :: v_et
+    real(kind=DOUBLE), dimension(5) :: sol_l, sol_r, fl, fr
+    real(kind=DOUBLE), dimension(5) :: sol_l_et, sol_r_et, lag_l, lag_r, fm
 
     rhol = sol_w_l(1)
     vn_l = dot_product(sol_w_l(2:4), n)
     pl = sol_w_l(5)
     sol_l = primit_to_conserv(sol_w_l)
-    el = sol_l(5)/rhol
 
     rhor = sol_w_r(1)
     vn_r = dot_product(sol_w_r(2:4), n)
     pr = sol_w_r(5)
     sol_r = primit_to_conserv(sol_w_r)
-    er = sol_r(5)/rhor
 
     fl(1)   = vn_l*sol_l(1)
     fl(2:4) = vn_l*sol_l(2:4) + pl*n
@@ -585,56 +654,79 @@ contains
     fr(2:4) = vn_r*sol_r(2:4) + pr*n
     fr(5)   = (sol_r(5) + pr)*vn_r
 
-    v_bar = (lambda_l*vn_l + lambda_r*vn_r - (pr - pl))/(lambda_r + lambda_l)
-
     v_et = vn_nodal
-
-    rhol_et = 1.0_DOUBLE/(1.0_DOUBLE/rhol + (v_et - vn_l)/lambda_l)
-    pl_bar = pl - lambda_l*(v_et - vn_l)
-    pvl_bar = pl*vn_l - lambda_l*(e_nodal - el)
-
-    sol_l_et(1)   = rhol_et
-    sol_l_et(2:4) = rhol_et*(sol_w_l(2:4) + (v_et - vn_l)*n)
-    !sol_l_et(5)   = rhol_et*(el + (pl*vn_l - pl_bar*v_et)/lambda_l)
-    sol_l_et(5)   = rhol_et*e_nodal
-
-    rhor_et = 1.0_DOUBLE/(1.0_DOUBLE/rhor + (vn_r - v_et)/lambda_r)
-    pr_bar = pr + lambda_r*(v_et - vn_r)
-    pvr_bar = pr*vn_r + lambda_r*(e_nodal - er)
-
-    sol_r_et(1)   = rhor_et
-    sol_r_et(2:4) = rhor_et*(sol_w_r(2:4) + (v_et - vn_r)*n)
-    !sol_r_et(5)   = rhor_et*(er + (pr_bar*v_et - pr*vn_r)/lambda_r)
-    sol_r_et(5)   = rhor_et*e_nodal
-
-    if (rhol_et < 0.0_DOUBLE .or. rhor_et < 0.0_DOUBLE) then
-      print *, "Negative specific volume MPCC !", rhol_et, rhor_et
-      print*, rhol, rhor
-      print*, lambda_l, lambda_r
-      print*, sol_l_et(2:4)/rhol_et
-      print*, sol_r_et(2:4)/rhor_et
-      print*,"R"
-      print*, 1.0_DOUBLE/rhor, (vn_r - v_et)/lambda_r
-      error stop
-    end if
 
     sl = vn_l - lambda_l/rhol
     sr = vn_r + lambda_r/rhor
 
-    lr_flux(:, 1) = 0.5_DOUBLE*(fl + fr) - 0.5_DOUBLE* &
-      (abs(sl)*(sol_l_et - sol_l) + &
-      abs(v_et)*(sol_r_et - sol_l_et) + &
-      abs(sr)*(sol_r - sol_r_et)) &
-      - 0.5_DOUBLE*(/0.0_DOUBLE, (pr_bar - pl_bar)*n, pvr_bar - pvl_bar/)
+    lag_l(1) = 0.0_DOUBLE
+    lag_l(2:4) = p_nodal*n
+    lag_l(5) = pv_l
+    lag_r(1) = 0.0_DOUBLE
+    lag_r(2:4) = p_nodal*n
+    lag_r(5) = pv_r
 
-    lr_flux(:, 2) = 0.5_DOUBLE*(fl + fr) - 0.5_DOUBLE* &
-      (abs(sl)*(sol_l_et - sol_l) + &
-      abs(v_et)*(sol_r_et - sol_l_et) + &
-      abs(sr)*(sol_r - sol_r_et)) &
-      + 0.5_DOUBLE*(/0.0_DOUBLE, (pr_bar - pl_bar)*n, pvr_bar - pvl_bar/)
+    ! Star states DERIVED from the new Lagrangian flux (Vincent's option A): Rankine-Hugoniot
+    ! across s_l and s_r with the star-region flux F_s* = v* U_s* + L_s*,
+    !     v* U_l* + L_l - F(U_l) = s_l (U_l* - U_l)  ->  U_l* = (F(U_l) - s_l U_l - L_l)/(v* - s_l)
+    !     F(U_r) - v* U_r* - L_r = s_r (U_r - U_r*)  ->  U_r* = (s_r U_r - F(U_r) + L_r)/(s_r - v*)
+    ! The mass component is that of multi_point (L carries no mass). The normal velocity of
+    ! U_l* is u_l + (p_l - p_p)/lambda_l, which equals v* only for p_p = pbar_l: imposing both
+    ! u*.n = v* and RH on the momentum forces pbar_l on the left and pbar_r on the right, and
+    ! the non-classical term 1/2 (pbar_r - pbar_l) of multi_point measures exactly that
+    ! incompatibility. Keeping multi_point's star states with the new L (first version)
+    ! broke RH across s_l/s_r and lost positivity at the first strong shock. With
+    ! p_nodal = pbar_s and pv_s = pbar_s v* these ARE multi_point's star states.
+    if (v_et - sl <= 0.0_DOUBLE .or. sr - v_et <= 0.0_DOUBLE) then
+      print *, "Negative specific volume MPENER !", sl, v_et, sr
+      error stop
+    end if
+    sol_l_et = (fl - sl*sol_l - lag_l)/(v_et - sl)
+    sol_r_et = (sr*sol_r - fr + lag_r)/(sr - v_et)
 
+    ! check of the closed-form star internal energy used by the lambda bound (caller):
+    ! eps*_s computed from the star state vs eps_s + B_s/lambda_s - D_s^2/(2 lambda_s^2)
+    block
+      real(kind=DOUBLE) :: e_star, e_form, eps_c
+      eps_c = sol_l(5)/rhol - 0.5_DOUBLE*dot_product(sol_w_l(2:4), sol_w_l(2:4))
+      e_star = (sol_l_et(5) - 0.5_DOUBLE*dot_product(sol_l_et(2:4), sol_l_et(2:4))/sol_l_et(1))/sol_l_et(1)
+      e_form = eps_c + (p_nodal*vn_l - pv_l)/lambda_l - 0.5_DOUBLE*(pl - p_nodal)**2/lambda_l**2
+      ener_check_maxdiff = max(ener_check_maxdiff, abs(e_star - e_form)/max(abs(eps_c), 1e-300_DOUBLE))
+      eps_c = sol_r(5)/rhor - 0.5_DOUBLE*dot_product(sol_w_r(2:4), sol_w_r(2:4))
+      e_star = (sol_r_et(5) - 0.5_DOUBLE*dot_product(sol_r_et(2:4), sol_r_et(2:4))/sol_r_et(1))/sol_r_et(1)
+      e_form = eps_c + (pv_r - p_nodal*vn_r)/lambda_r - 0.5_DOUBLE*(pr - p_nodal)**2/lambda_r**2
+      ener_check_maxdiff = max(ener_check_maxdiff, abs(e_star - e_form)/max(abs(eps_c), 1e-300_DOUBLE))
+    end block
+    ! entropy of the two star states against their cell: s = p/rho^gamma = (gamma-1) eps rho^(1-gamma)
+    if (ener_ent_interior) then
+    block
+      use ns_global_data_module, only: gamma
+      real(kind=DOUBLE) :: e_star, r_ent
+      e_star = (sol_l_et(5) - 0.5_DOUBLE*dot_product(sol_l_et(2:4), sol_l_et(2:4))/sol_l_et(1))/sol_l_et(1)
+      r_ent = (gamma - 1.0_DOUBLE)*e_star*sol_l_et(1)**(1.0_DOUBLE - gamma)/(pl/rhol**gamma)
+      ener_ent_n = ener_ent_n + 1
+      if (r_ent < 1.0_DOUBLE - 1e-10_DOUBLE) ener_ent_neg = ener_ent_neg + 1
+      ener_ent_min = min(ener_ent_min, r_ent)
+      e_star = (sol_r_et(5) - 0.5_DOUBLE*dot_product(sol_r_et(2:4), sol_r_et(2:4))/sol_r_et(1))/sol_r_et(1)
+      r_ent = (gamma - 1.0_DOUBLE)*e_star*sol_r_et(1)**(1.0_DOUBLE - gamma)/(pr/rhor**gamma)
+      ener_ent_n = ener_ent_n + 1
+      if (r_ent < 1.0_DOUBLE - 1e-10_DOUBLE) ener_ent_neg = ener_ent_neg + 1
+      ener_ent_min = min(ener_ent_min, r_ent)
+    end block
+    end if
 
-    lr_flux(:, 2) = -lr_flux(:, 2)
+    if (sl >= 0.0_DOUBLE) then
+      fm = fl
+    else if (v_et >= 0.0_DOUBLE) then
+      fm = v_et*sol_l_et + lag_l
+    else if (sr > 0.0_DOUBLE) then
+      fm = v_et*sol_r_et + lag_l
+    else
+      fm = fr - (lag_r - lag_l)
+    end if
+
+    lr_flux(:, 1) = fm
+    lr_flux(:, 2) = -(fm + (lag_r - lag_l))
   end subroutine multi_point_ener
 
   ! Reference:
@@ -761,6 +853,7 @@ contains
   subroutine compute_lambdas_and_solve_nodal_velocity(mesh, id_vert, sol_w_lr, lambda, v_bars, v_node, p_bound)
     use ns_global_data_module, only: bc_style, boundary_2d
     use linear_solver_module
+    use ns_global_data_module, only: vp_gcorr
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -780,6 +873,10 @@ contains
     real(kind=DOUBLE) :: rhor, vn_r, pr, ar, lambda_r
     real(kind=DOUBLE) :: v_et
     real(kind=DOUBLE), dimension(3) :: Rp, Bp
+    real(kind=DOUBLE), dimension(3,3) :: Gp, matG
+    real(kind=DOUBLE), dimension(3) :: Sp, dxc, vg
+    real(kind=DOUBLE) :: s_gc, detG
+    integer(kind=ENTIER) :: kg, ndg
     real(kind=DOUBLE), dimension(3, 3) :: mat
 
     Bp = wall_normal(mesh, id_vert)
@@ -790,6 +887,8 @@ contains
 
       mat(:, :) = 0.0_DOUBLE
       Rp(:) = 0.0_DOUBLE
+      Gp(:,:) = 0.0_DOUBLE
+      Sp(:) = 0.0_DOUBLE
 
       do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
         id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
@@ -875,6 +974,16 @@ contains
             mesh%sub_face(id_sub_face)%norm)
           Rp = Rp + mesh%sub_face(id_sub_face)%area* &
             (lambda_r + lambda_l)*v_bars(j)*mesh%sub_face(id_sub_face)%norm
+          if (vp_gcorr) then
+            ! Sp : part de PRESSION de Rp.  Gp : tenseur de moments, purement
+            ! geometrique (aucun lambda). Voir vp_gcorr dans lagrange_module.
+            Sp = Sp + mesh%sub_face(id_sub_face)%area &
+              *(sol_w_lr(5, 1, j) - sol_w_lr(5, 2, j))*mesh%sub_face(id_sub_face)%norm
+            dxc = mesh%elem(mesh%face(mesh%sub_face(id_sub_face)%mesh_face)%right_neigh)%coord &
+                - mesh%elem(mesh%face(mesh%sub_face(id_sub_face)%mesh_face)%left_neigh)%coord
+            Gp = Gp + mesh%sub_face(id_sub_face)%area &
+              *tensor_product_3(mesh%sub_face(id_sub_face)%norm, dxc)
+          end if
         end if
       end do
 
@@ -890,6 +999,27 @@ contains
       else
         call pseudo_inverse_inplace_lapack(3, mat)
         v_node = matmul(mat, Rp)
+        if (vp_gcorr) then
+          ndg = 3
+          if (boundary_2d) then
+            Gp(3,:) = 0.0_DOUBLE; Gp(:,3) = 0.0_DOUBLE; Gp(3,3) = 1.0_DOUBLE
+            ndg = 2
+          end if
+          detG = Gp(1,1)*(Gp(2,2)*Gp(3,3)-Gp(2,3)*Gp(3,2)) &
+               - Gp(1,2)*(Gp(2,1)*Gp(3,3)-Gp(2,3)*Gp(3,1)) &
+               + Gp(1,3)*(Gp(2,1)*Gp(3,2)-Gp(2,2)*Gp(3,1))
+          if (abs(detG) > 1.0e-30_DOUBLE) then
+            matG = matmul(mat, Gp)
+            s_gc = 0.0_DOUBLE
+            do kg = 1, ndg
+              s_gc = s_gc + matG(kg,kg)
+            end do
+            s_gc = s_gc / real(ndg, DOUBLE)
+            call lu_solve_inplace_lapack(3, Gp, vg, Sp)
+            v_node = matmul(mat, Rp - Sp) + s_gc*vg
+            if (boundary_2d) v_node(3) = 0.0_DOUBLE
+          end if
+        end if
       end if
     end do
   end subroutine compute_lambdas_and_solve_nodal_velocity
@@ -917,9 +1047,15 @@ contains
     real(kind=DOUBLE) :: v_et
     real(kind=DOUBLE), dimension(3) :: Rp, Bp
     real(kind=DOUBLE), dimension(3, 3) :: mat
+    real(kind=DOUBLE), dimension(2, mesh%vert(id_vert)%n_sub_faces_neigh) :: a_lr
 
     Bp = wall_normal(mesh, id_vert)
     v_node = 0.0_DOUBLE
+    ! etats fixes pendant les iterations : vitesses du son calculees une fois (cher en gaz reel)
+    do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
+      a_lr(1, j) = sound_speed_w(sol_w_lr(:, 1, j))
+      a_lr(2, j) = sound_speed_w(sol_w_lr(:, 2, j))
+    end do
     iter = 0
     do while (iter < 4)
       iter = iter + 1
@@ -937,12 +1073,12 @@ contains
         rhol = sol_w_lr(1, 1, j)
         vn_l = dot_product(sol_w_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm)
         pl = sol_w_lr(5, 1, j)
-        al = sound_speed_w(sol_w_lr(:, 1, j))
+        al = a_lr(1, j)
 
         rhor = sol_w_lr(1, 2, j)
         vn_r = dot_product(sol_w_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
         pr = sol_w_lr(5, 2, j)
-        ar = sound_speed_w(sol_w_lr(:, 2, j))
+        ar = a_lr(2, j)
 
         lambda_l = lambda(1, j)
         lambda_r = lambda(2, j)
@@ -1025,6 +1161,54 @@ contains
     end do
   end subroutine compute_lambdas_and_solve_nodal_velocity_iso
 
+  ! Velocity part of the nodal solve of multi_point_iso with the final lambdas: the same system with
+  ! the pressures removed, sum (lam_l + lam_r) (u.n) n = sum (lam_l vn_l + lam_r vn_r) n.
+  subroutine nodal_velocity_part_iso(mesh, id_vert, sol_w_lr, lambda, u_bar)
+    use ns_global_data_module, only: bc_style
+    use linear_solver_module
+    implicit none
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: id_vert
+    real(kind=DOUBLE), dimension(5, 2, mesh%vert(id_vert)%n_sub_faces_neigh), intent(in) :: sol_w_lr
+    real(kind=DOUBLE), dimension(2, mesh%vert(id_vert)%n_sub_faces_neigh), intent(in) :: lambda
+    real(kind=DOUBLE), dimension(3), intent(out) :: u_bar
+    integer(kind=ENTIER) :: j, id_sub_face, re
+    real(kind=DOUBLE) :: vn_l, vn_r, pb
+    real(kind=DOUBLE), dimension(3) :: Rp, Bp, n
+    real(kind=DOUBLE), dimension(3, 3) :: mat
+
+    Bp = wall_normal(mesh, id_vert)
+    mat = 0.0_DOUBLE
+    Rp = 0.0_DOUBLE
+    do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      re = mesh%face(mesh%sub_face(id_sub_face)%mesh_face)%right_neigh
+      n = mesh%sub_face(id_sub_face)%norm
+      vn_l = dot_product(sol_w_lr(2:4, 1, j), n)
+      vn_r = dot_product(sol_w_lr(2:4, 2, j), n)
+      if (is_wall(re)) then
+        if (bc_style == 0 .or. bc_style == 2) mat = mat + (lambda(1, j) + lambda(2, j))*tensor_product_3(n, n)
+        if (bc_style == 0) Rp = Rp + (lambda(1, j)*vn_l + lambda(2, j)*vn_r)*n
+      else
+        mat = mat + (lambda(1, j) + lambda(2, j))*tensor_product_3(n, n)
+        Rp = Rp + (lambda(1, j)*vn_l + lambda(2, j)*vn_r)*n
+      end if
+    end do
+    if (bc_style == 2) then
+      if (maxval(abs(Bp)) > 1e-8_DOUBLE) then
+        call pseudo_inverse_inplace_lapack(3, mat)
+        pb = dot_product(matmul(mat, Rp), Bp)/dot_product(matmul(mat, Bp), Bp)
+        u_bar = matmul(mat, Rp - pb*Bp)
+        u_bar = u_bar - dot_product(u_bar, Bp)/dot_product(Bp, Bp)*Bp
+      else
+        call lu_solve_inplace_lapack(3, mat, u_bar, Rp)
+      end if
+    else
+      call pseudo_inverse_inplace_lapack(3, mat)
+      u_bar = matmul(mat, Rp)
+    end if
+  end subroutine nodal_velocity_part_iso
+
   subroutine multi_point_pressure(sol_w_l, sol_w_r, n, lr_flux, p_nodal, &
       lambda_l, lambda_r, sl, sr)
     implicit none
@@ -1080,6 +1264,18 @@ contains
 
     sl = vn_l - lambda_l/rhol
     sr = vn_r + lambda_r/rhor
+
+    ! diagnostic only: star internal energies, computed and in closed form
+    mpp_diag(3) = el - 0.5_DOUBLE*dot_product(sol_w_l(2:4), sol_w_l(2:4))
+    mpp_diag(1) = (sol_l_et(5) - 0.5_DOUBLE*dot_product(sol_l_et(2:4), sol_l_et(2:4))/rhol_et)/rhol_et
+    mpp_diag(2) = mpp_diag(3) - p_nodal*(vn_bar - vn_l)/lambda_l - 0.5_DOUBLE*((pl - p_nodal)/lambda_l)**2
+    mpp_diag(6) = er - 0.5_DOUBLE*dot_product(sol_w_r(2:4), sol_w_r(2:4))
+    mpp_diag(4) = (sol_r_et(5) - 0.5_DOUBLE*dot_product(sol_r_et(2:4), sol_r_et(2:4))/rhor_et)/rhor_et
+    mpp_diag(5) = mpp_diag(6) + p_nodal*(vn_bar - vn_r)/lambda_r - 0.5_DOUBLE*((p_nodal - pr)/lambda_r)**2
+    mpp_diag(7) = -p_nodal*(vn_bar - vn_l)/lambda_l
+    mpp_diag(8) = -0.5_DOUBLE*((pl - p_nodal)/lambda_l)**2
+    mpp_diag(9) = p_nodal*(vn_bar - vn_r)/lambda_r
+    mpp_diag(10) = -0.5_DOUBLE*((p_nodal - pr)/lambda_r)**2
 
     lr_flux(:, 1) = 0.5_DOUBLE*(fl + fr) - 0.5_DOUBLE* &
       (abs(sl)*(sol_l_et - sol_l) + &
@@ -1243,6 +1439,179 @@ contains
       p_prev = p_node
     end do
   end subroutine compute_lambdas_and_solve_nodal_pressure
+
+  ! Split Lagrangian wave speed lam = rho a + rho Gamma Delta_f, Delta_f = max(0, u_l - u_r):
+  ! p_p = sum A c_f pt_f(lam_ac) / sum A c_f, c_f = 1/lam_l + 1/lam_r, delta_f = pt_f(lam) - pt_f(lam_ac).
+  subroutine nodal_pressure_split_lambda(mesh, id_vert, sol_w_lr, lambda, delta, p_node)
+    use ns_global_data_module, only: gamma
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: id_vert
+    real(kind=DOUBLE), dimension(5, 2, mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(in) :: sol_w_lr
+    real(kind=DOUBLE), dimension(2, mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(inout) :: lambda
+    real(kind=DOUBLE), dimension(mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(inout) :: delta
+    real(kind=DOUBLE), intent(inout) :: p_node
+
+    integer(kind=ENTIER) :: j, id_sub_face
+    real(kind=DOUBLE) :: rhol, vn_l, pl, rhor, vn_r, pr, lac_l, lac_r, lam_l, lam_r
+    real(kind=DOUBLE) :: dlt, pt_ac, pt_full, c_f, s1, s2, gam_sh
+
+    gam_sh = 0.5_DOUBLE*(gamma + 1.0_DOUBLE)
+    s1 = 0.0_DOUBLE
+    s2 = 0.0_DOUBLE
+    do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      rhol = sol_w_lr(1, 1, j)
+      vn_l = dot_product(sol_w_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm)
+      pl   = sol_w_lr(5, 1, j)
+      rhor = sol_w_lr(1, 2, j)
+      vn_r = dot_product(sol_w_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
+      pr   = sol_w_lr(5, 2, j)
+
+      dlt   = max(0.0_DOUBLE, vn_l - vn_r)
+      lac_l = rhol*sound_speed_w(sol_w_lr(:, 1, j))
+      lac_r = rhor*sound_speed_w(sol_w_lr(:, 2, j))
+      lam_l = lac_l + rhol*gam_sh*dlt
+      lam_r = lac_r + rhor*gam_sh*dlt
+
+      pt_ac   = (lac_r*pl + lac_l*pr - lac_l*lac_r*(vn_r - vn_l))/(lac_l + lac_r)
+      pt_full = (lam_r*pl + lam_l*pr - lam_l*lam_r*(vn_r - vn_l))/(lam_l + lam_r)
+      c_f     = 1.0_DOUBLE/lam_l + 1.0_DOUBLE/lam_r
+
+      delta(j) = pt_full - pt_ac
+      lambda(1, j) = lam_l
+      lambda(2, j) = lam_r
+      s1 = s1 + mesh%sub_face(id_sub_face)%area*c_f*pt_ac
+      s2 = s2 + mesh%sub_face(id_sub_face)%area*c_f
+    end do
+    p_node = s1/s2
+  end subroutine nodal_pressure_split_lambda
+
+  ! Face closure p*_f = pbar_f(lac) + delta_f + delta_p: q_f = pbar_f(lac) + delta_f per sub-face,
+  ! delta_p = -sum_f W_f Z_f(lac) [u]_f = p_p - <p>_p, W_f = A_f c_f / sum A c (full lam).
+  subroutine nodal_pressure_face_split(mesh, id_vert, sol_w_lr, lambda, q_f, delta_p)
+    use ns_global_data_module, only: gamma
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: id_vert
+    real(kind=DOUBLE), dimension(5, 2, mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(in) :: sol_w_lr
+    real(kind=DOUBLE), dimension(2, mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(inout) :: lambda
+    real(kind=DOUBLE), dimension(mesh%vert(id_vert)%n_sub_faces_neigh), &
+      intent(inout) :: q_f
+    real(kind=DOUBLE), intent(inout) :: delta_p
+
+    integer(kind=ENTIER) :: j, id_sub_face
+    real(kind=DOUBLE) :: rhol, vn_l, pl, rhor, vn_r, pr, lac_l, lac_r, lam_l, lam_r
+    real(kind=DOUBLE) :: dlt, pbar_ac, z_ac, pt_full, c_f, s1, s2, gam_sh
+
+    gam_sh = 0.5_DOUBLE*(gamma + 1.0_DOUBLE)
+    s1 = 0.0_DOUBLE
+    s2 = 0.0_DOUBLE
+    do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      rhol = sol_w_lr(1, 1, j)
+      vn_l = dot_product(sol_w_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm)
+      pl   = sol_w_lr(5, 1, j)
+      rhor = sol_w_lr(1, 2, j)
+      vn_r = dot_product(sol_w_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm)
+      pr   = sol_w_lr(5, 2, j)
+
+      dlt   = max(0.0_DOUBLE, vn_l - vn_r)
+      lac_l = rhol*sound_speed_w(sol_w_lr(:, 1, j))
+      lac_r = rhor*sound_speed_w(sol_w_lr(:, 2, j))
+      lam_l = lac_l + rhol*gam_sh*dlt
+      lam_r = lac_r + rhor*gam_sh*dlt
+
+      pbar_ac = (lac_r*pl + lac_l*pr)/(lac_l + lac_r)
+      z_ac    = lac_l*lac_r/(lac_l + lac_r)
+      pt_full = (lam_r*pl + lam_l*pr - lam_l*lam_r*(vn_r - vn_l))/(lam_l + lam_r)
+      c_f     = 1.0_DOUBLE/lam_l + 1.0_DOUBLE/lam_r
+
+      ! q_f = pbar_f(lac) + delta_f, delta_f = pt(lam) - pt(lac)
+      q_f(j) = pt_full + z_ac*(vn_r - vn_l)
+      lambda(1, j) = lam_l
+      lambda(2, j) = lam_r
+      s1 = s1 - mesh%sub_face(id_sub_face)%area*c_f*z_ac*(vn_r - vn_l)
+      s2 = s2 + mesh%sub_face(id_sub_face)%area*c_f
+    end do
+    delta_p = s1/s2
+  end subroutine nodal_pressure_face_split
+
+  ! Star states of multi_point_pressure_ph with p*_f = p_p + delta_f; energy flux
+  ! F_s = p_p u*_s + delta_f u^c, u^c = (lam_l u*_l + lam_r u*_r)/(lam_l + lam_r) = vn_bar.
+  subroutine multi_point_pressure_sh(sol_w_l, sol_w_r, n, lr_flux, p_nodal, delta, &
+      lambda_l, lambda_r, sl, sr)
+    implicit none
+
+    real(kind=DOUBLE), intent(in) :: p_nodal, delta
+    real(kind=DOUBLE), dimension(5), intent(in) :: sol_w_l, sol_w_r
+    real(kind=DOUBLE), dimension(3), intent(in) :: n
+    real(kind=DOUBLE), dimension(5) :: sol_l, sol_r
+    real(kind=DOUBLE), intent(inout) :: lambda_l, lambda_r
+    real(kind=DOUBLE), dimension(5, 2), intent(inout) :: lr_flux
+    real(kind=DOUBLE), intent(inout) :: sl, sr
+
+    real(kind=DOUBLE) :: rhol, rhor, vn_l, vn_r, pl, pr, el, er, pst, fe_l, fe_r
+    real(kind=DOUBLE) :: vn_bar, vn_l_et, vn_r_et, rhol_et, rhor_et
+    real(kind=DOUBLE), dimension(3) :: vt_l, vt_r
+    real(kind=DOUBLE), dimension(5) :: fl, fr, sol_l_et, sol_r_et
+
+    rhol  = sol_w_l(1)
+    vn_l  = dot_product(sol_w_l(2:4), n)
+    pl    = sol_w_l(5)
+    vt_l  = sol_w_l(2:4) - vn_l*n
+    sol_l = primit_to_conserv(sol_w_l)
+    el    = sol_l(5)/rhol
+
+    rhor  = sol_w_r(1)
+    vn_r  = dot_product(sol_w_r(2:4), n)
+    pr    = sol_w_r(5)
+    vt_r  = sol_w_r(2:4) - vn_r*n
+    sol_r = primit_to_conserv(sol_w_r)
+    er    = sol_r(5)/rhor
+
+    fl(1)   = vn_l*sol_l(1)
+    fl(2:4) = vn_l*sol_l(2:4) + pl*n
+    fl(5)   = (sol_l(5) + pl)*vn_l
+
+    fr(1)   = vn_r*sol_r(1)
+    fr(2:4) = vn_r*sol_r(2:4) + pr*n
+    fr(5)   = (sol_r(5) + pr)*vn_r
+
+    pst    = p_nodal + delta
+    vn_bar = (lambda_l*vn_l + lambda_r*vn_r - (pr - pl))/(lambda_r + lambda_l)
+
+    vn_l_et = vn_l - (pst - pl)/lambda_l
+    vn_r_et = vn_r + (pst - pr)/lambda_r
+    fe_l = p_nodal*vn_l_et + delta*vn_bar
+    fe_r = p_nodal*vn_r_et + delta*vn_bar
+
+    rhol_et  = 1.0_DOUBLE/(1.0_DOUBLE/rhol + (vn_bar - vn_l)/lambda_l)
+    sol_l_et(1)   = rhol_et
+    sol_l_et(2:4) = rhol_et*(vt_l + vn_l_et*n)
+    sol_l_et(5)   = rhol_et*(el + (pl*vn_l - fe_l)/lambda_l)
+
+    rhor_et  = 1.0_DOUBLE/(1.0_DOUBLE/rhor + (vn_r - vn_bar)/lambda_r)
+    sol_r_et(1)   = rhor_et
+    sol_r_et(2:4) = rhor_et*(vt_r + vn_r_et*n)
+    sol_r_et(5)   = rhor_et*(er + (fe_r - pr*vn_r)/lambda_r)
+
+    sl = vn_l - lambda_l/rhol
+    sr = vn_r + lambda_r/rhor
+
+    lr_flux(:, 1) = 0.5_DOUBLE*(fl + fr) - 0.5_DOUBLE* &
+      (abs(sl)*(sol_l_et - sol_l) + &
+      abs(vn_bar)*(sol_r_et - sol_l_et) + &
+      abs(sr)*(sol_r - sol_r_et))
+    lr_flux(:, 2) = -lr_flux(:, 1)
+  end subroutine multi_point_pressure_sh
 
   subroutine compute_lambdas_and_solve_nodal_velocity_new(ng, weight, norm, &
       lambda_l, lambda_r, sol_w_l, sol_w_r, v_node)
@@ -1631,4 +2000,95 @@ contains
     lr_flux(:, 2) = -(fr - sl_p*(sol_p - sol_l) - sr_p*(sol_r - sol_p))
   end subroutine multi_point_vilar
 
+  ! multi_point_ener of the silvia branch (nodal energy e_nodal), used by subfvsilvia
+    subroutine multi_point_ener_silvia(sol_w_l, sol_w_r, n, lr_flux, vn_nodal, e_nodal, &
+      lambda_l, lambda_r, sl, sr)
+    implicit none
+
+    real(kind=DOUBLE), intent(in) :: vn_nodal, e_nodal
+    real(kind=DOUBLE), dimension(5), intent(in) :: sol_w_l, sol_w_r
+    real(kind=DOUBLE), dimension(3), intent(in) :: n
+    real(kind=DOUBLE), dimension(5) :: sol_l, sol_r
+    real(kind=DOUBLE), intent(inout) :: lambda_l, lambda_r
+    real(kind=DOUBLE), dimension(5, 2), intent(inout) :: lr_flux
+    real(kind=DOUBLE), intent(inout) :: sl, sr
+
+    real(kind=DOUBLE) :: rhol, rhor, vn_l, vn_r
+    real(kind=DOUBLE) :: pl, pr, rhol_et, rhor_et
+    real(kind=DOUBLE) :: v_et, el, er
+    real(kind=DOUBLE) :: v_bar, pl_bar, pr_bar, pvl_bar, pvr_bar
+    real(kind=DOUBLE), dimension(5) :: fl, fr
+    real(kind=DOUBLE), dimension(5) :: sol_l_et, sol_r_et
+
+    rhol = sol_w_l(1)
+    vn_l = dot_product(sol_w_l(2:4), n)
+    pl = sol_w_l(5)
+    sol_l = primit_to_conserv(sol_w_l)
+    el = sol_l(5)/rhol
+
+    rhor = sol_w_r(1)
+    vn_r = dot_product(sol_w_r(2:4), n)
+    pr = sol_w_r(5)
+    sol_r = primit_to_conserv(sol_w_r)
+    er = sol_r(5)/rhor
+
+    fl(1)   = vn_l*sol_l(1)
+    fl(2:4) = vn_l*sol_l(2:4) + pl*n
+    fl(5)   = (sol_l(5) + pl)*vn_l
+
+    fr(1)   = vn_r*sol_r(1)
+    fr(2:4) = vn_r*sol_r(2:4) + pr*n
+    fr(5)   = (sol_r(5) + pr)*vn_r
+
+    v_bar = (lambda_l*vn_l + lambda_r*vn_r - (pr - pl))/(lambda_r + lambda_l)
+
+    v_et = vn_nodal
+
+    rhol_et = 1.0_DOUBLE/(1.0_DOUBLE/rhol + (v_et - vn_l)/lambda_l)
+    pl_bar = pl - lambda_l*(v_et - vn_l)
+    pvl_bar = pl*vn_l - lambda_l*(e_nodal - el)
+
+    sol_l_et(1)   = rhol_et
+    sol_l_et(2:4) = rhol_et*(sol_w_l(2:4) + (v_et - vn_l)*n)
+    !sol_l_et(5)   = rhol_et*(el + (pl*vn_l - pl_bar*v_et)/lambda_l)
+    sol_l_et(5)   = rhol_et*e_nodal
+
+    rhor_et = 1.0_DOUBLE/(1.0_DOUBLE/rhor + (vn_r - v_et)/lambda_r)
+    pr_bar = pr + lambda_r*(v_et - vn_r)
+    pvr_bar = pr*vn_r + lambda_r*(e_nodal - er)
+
+    sol_r_et(1)   = rhor_et
+    sol_r_et(2:4) = rhor_et*(sol_w_r(2:4) + (v_et - vn_r)*n)
+    !sol_r_et(5)   = rhor_et*(er + (pr_bar*v_et - pr*vn_r)/lambda_r)
+    sol_r_et(5)   = rhor_et*e_nodal
+
+    if (rhol_et < 0.0_DOUBLE .or. rhor_et < 0.0_DOUBLE) then
+      print *, "Negative specific volume MPCC !", rhol_et, rhor_et
+      print*, rhol, rhor
+      print*, lambda_l, lambda_r
+      print*, sol_l_et(2:4)/rhol_et
+      print*, sol_r_et(2:4)/rhor_et
+      print*,"R"
+      print*, 1.0_DOUBLE/rhor, (vn_r - v_et)/lambda_r
+      error stop
+    end if
+
+    sl = vn_l - lambda_l/rhol
+    sr = vn_r + lambda_r/rhor
+
+    lr_flux(:, 1) = 0.5_DOUBLE*(fl + fr) - 0.5_DOUBLE* &
+      (abs(sl)*(sol_l_et - sol_l) + &
+      abs(v_et)*(sol_r_et - sol_l_et) + &
+      abs(sr)*(sol_r - sol_r_et)) &
+      - 0.5_DOUBLE*(/0.0_DOUBLE, (pr_bar - pl_bar)*n, pvr_bar - pvl_bar/)
+
+    lr_flux(:, 2) = 0.5_DOUBLE*(fl + fr) - 0.5_DOUBLE* &
+      (abs(sl)*(sol_l_et - sol_l) + &
+      abs(v_et)*(sol_r_et - sol_l_et) + &
+      abs(sr)*(sol_r - sol_r_et)) &
+      + 0.5_DOUBLE*(/0.0_DOUBLE, (pr_bar - pl_bar)*n, pvr_bar - pvl_bar/)
+
+
+    lr_flux(:, 2) = -lr_flux(:, 2)
+  end subroutine multi_point_ener_silvia
 end module ns_euler_rs_module

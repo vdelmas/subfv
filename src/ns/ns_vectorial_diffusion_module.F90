@@ -198,9 +198,9 @@ contains
   end subroutine build_momentum_diff_nodal_system
 
   subroutine build_momentum_diff_mat_into_global_mat_diag(mesh, diag, rhs, sol, mu_arr, mu0corr)
+    use ns_global_data_module, only: diff_dom_mom
     use linear_solver_module, &
-      only: eye3, tensor_product_3, inv_lapack, matmul3_blas, &
-      matmul2_blas, matvec2_blas, matvec_blas
+      only: eye3, tensor_product_3, schur_lu_blas, schur_sym_blas, chol_lt_solve_blas, matvec_blas
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -218,7 +218,12 @@ contains
     real(kind=DOUBLE), dimension(:, :, :), allocatable :: blc_3
     real(kind=DOUBLE), dimension(3, 3) :: Spc, tp
     real(kind=DOUBLE), dimension(3) :: norml, SpcVF, VfmVe
+    real(kind=DOUBLE), dimension(:, :, :), allocatable :: mself
+    real(kind=DOUBLE), dimension(:, :), allocatable :: moff
+    integer(kind=ENTIER) :: r, ii
+    logical :: bnd
 
+    allocate(mself(3, 3, mesh%n_elems), moff(3, mesh%n_elems)); mself = 0.0_DOUBLE; moff = 0.0_DOUBLE
     do id_vert = 1, mesh%n_vert
       if( .not. mesh%vert(id_vert)%is_ghost ) then
         nsfn = mesh%vert(id_vert)%n_sub_faces_neigh
@@ -256,16 +261,17 @@ contains
           blc_3(:, :, p) = transpose(Spc) / sol(1, iep)
         end do
 
-        ! Compute Vf = S*Ve + B, then invert N in-place, compute all products with dgemm
+        ! LU de N : S <- N^{-1} S, B <- N^{-1} B, puis Vf = N^{-1}*(S*Ve+B)
+        ! N symetrique definie positive sauf aux noeuds de bord (lignes de CL)
+        bnd = any(mesh%sub_face(mesh%vert(id_vert)%sub_face_neigh(1:nsfn))%right_sub_elem_neigh <= 0)
+        if (bnd) then
+          call schur_lu_blas(S_tilde_T, N, S, B, SNS, SB, 3*nsen, 3*nsfn, 3*nsen)
+        else
+          call schur_sym_blas(N, S, B, SNS, SB, 3*nsfn, 3*nsen)
+        end if
         call matvec_blas(S, Ve, Vf, 3*nsfn, 3*nsen)
         Vf = Vf + B
-
-        call inv_lapack(3*nsfn, N)
-        call matmul3_blas(S_tilde_T, N, S, SNS, 3*nsen, 3*nsfn, 3*nsfn, 3*nsen)
-        call matvec2_blas(S_tilde_T, N, B, SB, 3*nsen, 3*nsfn, 3*nsfn)
-        ! B is no longer needed; reuse as temp for N^{-1}*(S*Ve+B)
-        call matvec_blas(N, Vf, B, 3*nsfn, 3*nsfn)
-        Vf = B
+        if (.not. bnd) call chol_lt_solve_blas(3*nsfn, N, Vf)
         call matvec_blas(SNS, Ve, SNS_Ve, 3*nsen, 3*nsen)
 
         do l = 1, nsen
@@ -277,6 +283,18 @@ contains
             + SNS_Ve(3*(l-1)+1:3*l) &
             - matmul(SNS(3*(l-1)+1:3*l, 3*(l-1)+1:3*l), Ve(3*(l-1)+1:3*l)) &
             + SB(3*(l-1)+1:3*l)
+          ! travail v.f du bloc propre implicite (v fige), annule a convergence
+          tp = - SNS(3*(l-1)+1:3*l, 3*(l-1)+1:3*l)/sol(1, iel) + blc_3(:, :, l)
+          diag(5, 2:4, iel) = diag(5, 2:4, iel) + matmul(Ve(3*(l-1)+1:3*l), tp)
+          rhs(5, iel) = rhs(5, iel) + dot_product(Ve(3*(l-1)+1:3*l), matmul(tp, sol(2:4, iel)))
+          mself(:, :, iel) = mself(:, :, iel) + tp
+          do p = 1, nsen
+            if (p == l) cycle
+            iep = mesh%sub_elem(mesh%vert(id_vert)%sub_elem_neigh(p))%mesh_elem
+            do r = 1, 3
+              moff(r, iel) = moff(r, iel) + sum(abs(SNS(3*(l-1)+r, 3*(p-1)+1:3*p)))/sol(1, iep)
+            end do
+          end do
         end do
 
         !Add viscous work (Vf = N^{-1}*(S*Ve+B) already computed)
@@ -317,11 +335,22 @@ contains
         deallocate (N, S, SNS, B, S_tilde_T, Ve, Vf, SB, SNS_Ve, blc_3)
       end if
     end do
+    ! V/dt manquant par ligne : diagonale contre hors-diagonale du bloc propre + couplages explicites
+    if (.not. allocated(diff_dom_mom)) allocate(diff_dom_mom(mesh%n_elems))
+    diff_dom_mom = 0.0_DOUBLE
+    do ii = 1, mesh%n_elems
+      do r = 1, 3
+        diff_dom_mom(ii) = max(diff_dom_mom(ii), &
+          moff(r, ii) + sum(abs(mself(r, :, ii))) - abs(mself(r, r, ii)) - mself(r, r, ii))
+      end do
+    end do
+    deallocate(mself, moff)
   end subroutine build_momentum_diff_mat_into_global_mat_diag
 
   subroutine compute_mu(mesh, sol, num_procs, mu_arr, mu0corr)
     use mpi
-    use ns_global_data_module, only: use_sutherland, mu_p
+    use ns_global_data_module, only: use_sutherland, use_keyes, mu_p, eos_type, kap_arr
+    use ns_euler_primitives_module, only: eos_transport
     implicit none
 
     type(mesh_type), intent(in) :: mesh
@@ -331,8 +360,29 @@ contains
     real(kind=DOUBLE), intent(out) :: mu0corr
 
     integer(kind=ENTIER) :: id_elem, mpi_ierr
+    real(kind=DOUBLE) :: e
 
-    if (use_sutherland) then
+    if (eos_type /= 0) then
+      ! mu et conductivite (figee + reactive) de la table d'equilibre
+      if (.not. allocated(kap_arr)) allocate(kap_arr(mesh%n_elems))
+      mu0corr = 1e12_DOUBLE
+      do id_elem = 1, mesh%n_elems
+        e = sol(5, id_elem)/sol(1, id_elem) &
+          - 0.5_DOUBLE*dot_product(sol(2:4, id_elem), sol(2:4, id_elem))/sol(1, id_elem)**2
+        call eos_transport(sol(1, id_elem), e, mu_arr(id_elem), kap_arr(id_elem))
+        mu0corr = min(mu0corr, mu_arr(id_elem))
+      end do
+      if (num_procs > 1) call MPI_ALLREDUCE(MPI_IN_PLACE, mu0corr, 1, &
+        MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
+    else if (use_keyes) then
+      mu0corr = 1e12_DOUBLE
+      do id_elem = 1, mesh%n_elems
+        mu_arr(id_elem) = mu_keyes(sol(:, id_elem))
+        mu0corr = min(mu0corr, mu_arr(id_elem))
+      end do
+      if (num_procs > 1) call MPI_ALLREDUCE(MPI_IN_PLACE, mu0corr, 1, &
+        MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD, mpi_ierr)
+    else if (use_sutherland) then
       mu0corr = 1e12_DOUBLE
       do id_elem = 1, mesh%n_elems
         mu_arr(id_elem) = mu_sutherland(sol(:, id_elem))
@@ -357,4 +407,16 @@ contains
     T = temp_u(sol)
     mu_sutherland = mu0*(T/T0)**(1.5_DOUBLE)*(T0 + C0)/(T + C0)
   end function mu_sutherland
+
+  ! Keyes, azote : mu = 1.418e-6 sqrt(T)/(1 + (116.4/T) 10^(-5/T))
+  pure function mu_keyes(sol)
+    use ns_euler_primitives_module, only: temp_u
+    implicit none
+    real(kind=DOUBLE), dimension(5), intent(in) :: sol
+
+    real(kind=DOUBLE) :: mu_keyes, T
+
+    T = temp_u(sol)
+    mu_keyes = 1.418e-6_DOUBLE*sqrt(T)/(1.0_DOUBLE + 116.4_DOUBLE/T*10.0_DOUBLE**(-5.0_DOUBLE/T))
+  end function mu_keyes
 end module ns_vectorial_diffusion_module

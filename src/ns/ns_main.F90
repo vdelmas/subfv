@@ -13,6 +13,8 @@ program main
   use ns_euler_module
   use ns_vectorial_diffusion_module
   use ns_diffusion_module
+  use ns_euler_primitives_module, only: eos_load_table
+  use ns_anderson_module, only: anderson_update
 
   implicit none
 
@@ -29,7 +31,9 @@ program main
   type(mpi_send_recv_type) :: mpi_send_recv
   real(kind=DOUBLE), dimension(:, :, :), allocatable :: mat_diag, cell_grad, &
     nodal_grad, mat_h_p
-  real(kind=DOUBLE), dimension(:, :), allocatable    :: sol, rhs, vp, soln, delta_sol
+  real(kind=DOUBLE), dimension(:, :), allocatable    :: sol, rhs, vp, soln, delta_sol, sol_prev
+  integer(kind=ENTIER) :: aa_used, aa_restarts = 0
+  logical :: aa_restarted
   real(kind=DOUBLE), dimension(:), allocatable       :: sum_lambda, h_p
 
   call MPI_INIT(mpi_ierr)
@@ -37,7 +41,9 @@ program main
   call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
 
   call read_input_parameters("input_data.f")
+  if (eos_type /= 0) call eos_load_table(eos_table, eos_type)
   call init_flags()
+  part_weight_nodal = activate_diffusion
 
   call read_mesh_msh(mesh, meshfile_path, meshfile, &
     n_bc, bc_name, me, num_procs, mpi_send_recv)
@@ -52,6 +58,7 @@ program main
   allocate(sol(5, mesh%n_elems))           ; sol       = 0.0_DOUBLE
   allocate(soln(5, mesh%n_elems))          ; soln      = 0.0_DOUBLE
   allocate(delta_sol(5, mesh%n_elems))     ; delta_sol = 0.0_DOUBLE
+  if (use_anderson .and. aa_depth > 0) allocate(sol_prev(5, mesh%n_elems))
   allocate(rhs(5, mesh%n_elems))           ; rhs       = 0.0_DOUBLE
   allocate(sum_lambda(mesh%n_elems))       ; sum_lambda = 0.0_DOUBLE
   allocate(mat_diag(5, 5, mesh%n_elems))   ; mat_diag  = 0.0_DOUBLE
@@ -65,7 +72,7 @@ program main
     ! compute_ellip call removed 2026-09-15 (dead code, see ns_euler_zb_module.F90); mat_h_p stays 0
   end do
 
-  call init_residual_file(me, fn_residual)
+  call init_residual_file(me, fn_residual, mesh)
 
   t = 0.0_DOUBLE
   iter = 0
@@ -79,10 +86,10 @@ program main
   call system_clock(start_count)
 
   do while (res > final_res .and. iter <= n_max_iter)
-    call mpi_barrier(mpi_comm_world, mpi_ierr)
+    if (use_anderson .and. aa_depth > 0) sol_prev = sol
     call compute_rhs_ns(mesh, sol, mpi_send_recv, num_procs, &
       rhs, mat_diag, sum_lambda, cell_grad, nodal_grad, vp, h_p, mat_h_p)
-    if (second_order) then
+    if (second_order .or. time_rk2) then
       soln = sol
       call add_timedisc_and_solve(mesh, sol, rhs, mat_diag, sum_lambda, &
         delta_sol, res, res_vect, num_procs, me, 2.0_DOUBLE, 1.0_DOUBLE, cfl, t, dt)
@@ -93,10 +100,20 @@ program main
         delta_sol, res, res_vect, num_procs, me, 1.0_DOUBLE, 1.0_DOUBLE, cfl, t, dt)
       sol = soln
     else
+      ! echange des fantomes recouvert par la mise a jour (fantomes a jour en sortie)
       call add_timedisc_and_solve(mesh, sol, rhs, mat_diag, sum_lambda, &
-        delta_sol, res, res_vect, num_procs, me, 1.0_DOUBLE, 1.0_DOUBLE, cfl, t, dt)
+        delta_sol, res, res_vect, num_procs, me, 1.0_DOUBLE, 1.0_DOUBLE, cfl, t, dt, mpi_send_recv)
     end if
-    if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
+    if (use_anderson .and. aa_depth > 0 .and. iter >= aa_start) then
+      call anderson_update(mesh, aa_depth, sol_prev, sol, num_procs, aa_used, aa_restarted)
+      if (aa_restarted) aa_restarts = aa_restarts + 1
+      if (me == 0 .and. (aa_restarted .or. mod(iter, n_iter_print) == 0)) &
+        print '(a,i8,a,i3,a,l2,a,i6)', ' ANDERSON iter', iter, ' m_used', aa_used, &
+          ' restarted', aa_restarted, ' n_restarts', aa_restarts
+    end if
+    if (num_procs > 1 .and. (second_order .or. time_rk2 .or. &
+      (use_anderson .and. aa_depth > 0 .and. iter >= aa_start))) &
+      call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
     call write_iter_info(iter, res, res_vect, me, fn_residual, start_count, count_rate, &
       mesh, sol, delta_sol, cell_grad, nodal_grad, vp, h_p, mat_h_p)
     iter = iter + 1
@@ -112,8 +129,8 @@ program main
   teu_total = int(iter, ENTIER_D) * int(mesh%n_elems, ENTIER_D)
   if (num_procs > 1) then
     call MPI_ALLREDUCE(MPI_IN_PLACE, teu_total, 1, MPI_INTEGER8,         MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
-    call MPI_ALLREDUCE(MPI_IN_PLACE, end_count, 1, MPI_INT,              MPI_MAX, MPI_COMM_WORLD, mpi_ierr)
-    wall_time = real(end_count - start_count, DOUBLE) / real(count_rate, DOUBLE)
+    ! duree locale puis maximum : les horloges (system_clock) de deux noeuds ne sont pas synchronisees
+    call MPI_ALLREDUCE(MPI_IN_PLACE, wall_time, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD, mpi_ierr)
   end if
   if (me == 0) then
     print *, "  --------------------------------------------------------"
@@ -130,7 +147,8 @@ contains
     use precision_module
     use mpi_module
     use mesh_module
-    use ns_global_data_module, only: second_order, activate_diffusion, cfl, method
+    use ns_global_data_module, only: second_order, activate_diffusion, cfl, method, &
+      wip_diss, grad_filled, zb_pdiv
     use ns_euler_module, only: compute_euler_flux, compute_cell_grad_from_nodal_grad, &
       flux_limiting
     use ns_vectorial_diffusion_module, only: compute_mu, &
@@ -157,6 +175,19 @@ contains
     rhs = 0.0_DOUBLE; sum_lambda = 0.0_DOUBLE
     mat_diag = 0.0_DOUBLE; cell_grad = 0.0_DOUBLE; nodal_grad = 0.0_DOUBLE
 
+    ! wip_diss == 2 tire sa dissipation d'une divergence, donc des gradients de
+    ! maille. On les remplit AVANT la passe d'ordre 1 pour que la variante
+    ! existe a l'ordre 1 aussi : second_order est passe separement a
+    ! compute_euler_flux et c'est lui seul qui pilote la reconstruction des
+    ! etats, donc remplir cell_grad ici ne change RIEN pour les autres schemas
+    ! (grad n'est lu par reconstruct_lr_w que si second_order est vrai).
+    grad_filled = .false.
+    if (wip_diss == 2 .or. zb_pdiv == 1) then
+      call compute_cell_grad_from_nodal_grad(mesh, sol, cell_grad, nodal_grad, method)
+      if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 3*5, cell_grad)
+      grad_filled = .true.
+    end if
+
     call compute_euler_flux(mesh, sol, rhs, cell_grad, sum_lambda, &
       .false., vp, h_p, mat_h_p)
     if (second_order) then
@@ -164,6 +195,7 @@ contains
       rhs_o2 = 0.0_DOUBLE; sum_lambda_o2 = 0.0_DOUBLE
       call compute_cell_grad_from_nodal_grad(mesh, sol, cell_grad, nodal_grad, method)
       if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 3*5, cell_grad)
+      grad_filled = .true.
       call compute_euler_flux(mesh, sol, rhs_o2, cell_grad, sum_lambda_o2, &
         .true., vp, h_p, mat_h_p)
       call flux_limiting(mesh, sol, rhs, rhs_o2, sum_lambda, cfl)

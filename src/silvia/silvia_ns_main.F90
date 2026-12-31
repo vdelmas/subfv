@@ -11,16 +11,20 @@ program silvia_ns_main
   use silvia_base_module
   use ns_euler_module, only: add_timedisc_and_solve
   use ns_io_module, only: write_sol, init_residual_file, write_iter_info, restart_from_vtu_file
+  use ns_anderson_module, only: anderson_update
+  use ns_global_data_module, only: ns_t => t
   use ns_vectorial_diffusion_module, only: compute_mu, build_momentum_diff_mat_into_global_mat_diag
   use ns_diffusion_module, only: build_diff_mat_into_global_mat_diag
 
   implicit none
 
   integer :: mpi_ierr
-  integer(kind=ENTIER) :: me, num_procs, fn_residual, iter, i, count_rate, count_max, start_count
+  integer(kind=ENTIER) :: me, num_procs, fn_residual, iter, i, count_rate, count_max, start_count, aa_used
+  logical :: aa_restarted
   type(mesh_type) :: mesh
   type(mpi_send_recv_type) :: mpi_send_recv
-  real(kind=DOUBLE), allocatable :: sol(:, :), sol_w(:, :), soln(:, :), rhs(:, :), delta_sol(:, :), sum_lambda(:)
+  real(kind=DOUBLE), allocatable :: sol(:, :), sol_w(:, :), soln(:, :), sol_prev(:, :), rhs(:, :), delta_sol(:, :)
+  real(kind=DOUBLE), allocatable :: sum_lambda(:)
   real(kind=DOUBLE), allocatable :: mat_diag(:, :, :), grad(:, :, :), hess(:, :, :, :), grad_p(:, :, :), hess_p(:, :, :, :)
   real(kind=DOUBLE), allocatable :: qpw(:, :, :), qpw_face(:, :, :), qpw_vol(:, :, :)
   real(kind=DOUBLE), allocatable :: cell_grad(:, :, :), nodal_grad(:, :, :), vp(:, :), h_p(:), mat_h_p(:, :, :)
@@ -45,7 +49,8 @@ program silvia_ns_main
   aho_eps_weight_h = aho_eps_h
   aho_hess_oi_from_grad = hess_oi_grad
 
-  allocate(sol(5, mesh%n_elems), sol_w(5, mesh%n_elems), soln(5, mesh%n_elems), rhs(5, mesh%n_elems))
+  allocate(sol(5, mesh%n_elems), sol_w(5, mesh%n_elems), soln(5, mesh%n_elems), sol_prev(5, mesh%n_elems))
+  allocate(rhs(5, mesh%n_elems))
   allocate(delta_sol(5, mesh%n_elems), sum_lambda(mesh%n_elems), mat_diag(5, 5, mesh%n_elems))
   allocate(grad(5, 3, mesh%n_elems), hess(5, 3, 3, mesh%n_elems), grad_p(5, 3, mesh%n_vert), hess_p(5, 3, 3, mesh%n_vert))
   allocate(cell_grad(3, 5, mesh%n_elems), nodal_grad(3, 5, mesh%n_vert), vp(3, mesh%n_vert), h_p(mesh%n_vert))
@@ -60,26 +65,32 @@ program silvia_ns_main
   if (init_restart) call restart_from_vtu_file(mesh, sol, restart_file, me, num_procs)
   if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
 
-  call init_residual_file(me, fn_residual)
+  call init_residual_file(me, fn_residual, mesh)
   time = 0.0_DOUBLE; iter = 0; res = final_res + 1.0_DOUBLE
   call system_clock(count_rate=count_rate, count_max=count_max)
   call system_clock(start_count)
+  ! pseudo-time loop of subfvns: midpoint at order >= 2, ghost exchange overlapped by the update at order 1
   do while (res > final_res .and. iter <= n_max_iter)
+    if (use_anderson .and. aa_depth > 0) sol_prev = sol
     call compute_residual(sol)
     if (order >= 2) then
       soln = sol
       call add_timedisc_and_solve(mesh, sol, rhs, mat_diag, sum_lambda, &
-        delta_sol, res, res_vect, num_procs, me, 1.0_DOUBLE, 1.0_DOUBLE, cfl, time, dt_pseudo)
+        delta_sol, res, res_vect, num_procs, me, 2.0_DOUBLE, 1.0_DOUBLE, cfl, time, dt_pseudo)
       if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
       call compute_residual(sol)
-      call add_timedisc_and_solve(mesh, sol, rhs, mat_diag, sum_lambda, &
+      call add_timedisc_and_solve(mesh, soln, rhs, mat_diag, sum_lambda, &
         delta_sol, res, res_vect, num_procs, me, 1.0_DOUBLE, 1.0_DOUBLE, cfl, time, dt_pseudo)
-      sol = 0.5_DOUBLE*(soln + sol)
+      sol = soln
     else
       call add_timedisc_and_solve(mesh, sol, rhs, mat_diag, sum_lambda, &
-        delta_sol, res, res_vect, num_procs, me, 1.0_DOUBLE, 1.0_DOUBLE, cfl, time, dt_pseudo)
+        delta_sol, res, res_vect, num_procs, me, 1.0_DOUBLE, 1.0_DOUBLE, cfl, time, dt_pseudo, mpi_send_recv)
     end if
-    if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
+    if (use_anderson .and. aa_depth > 0 .and. iter >= aa_start) &
+      call anderson_update(mesh, int(aa_depth, ENTIER), sol_prev, sol, num_procs, aa_used, aa_restarted)
+    if (num_procs > 1 .and. (order >= 2 .or. (use_anderson .and. aa_depth > 0 .and. iter >= aa_start))) &
+      call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 5, sol)
+    ns_t = time
     call write_iter_info(iter, res, res_vect, me, fn_residual, start_count, count_rate, &
       mesh, sol, delta_sol, cell_grad, nodal_grad, vp, h_p, mat_h_p)
     iter = iter + 1

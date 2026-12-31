@@ -1,4 +1,5 @@
 module acoustic_module
+  use mpi
   use precision_module
   use mesh_module
   use mesh_reading_module
@@ -66,23 +67,31 @@ contains
     type(mesh_type), intent(in) :: mesh
     real(kind=DOUBLE), dimension(4, mesh%n_elems), intent(in) :: sol
 
-    integer :: i, id_elem
+    integer :: i
+    integer(kind=ENTIER) :: n_owned, mpi_ierr, me
     real(kind=DOUBLE) :: r, theta, phi, error, exact_sol(4), tot_volume
 
     error = 0.0_DOUBLE
     tot_volume = 0.0_DOUBLE
+    n_owned = 0
     do i=1,mesh%n_elems
+      if (mesh%elem(i)%is_ghost) cycle
+      n_owned = n_owned + 1
       r = norm2(mesh%elem(i)%coord)
       theta = atan2(norm2(mesh%elem(i)%coord(2:3)), mesh%elem(i)%coord(1))
-      phi = atan2(mesh%elem(id_elem)%coord(3), mesh%elem(id_elem)%coord(2))
+      phi = atan2(mesh%elem(i)%coord(3), mesh%elem(i)%coord(2))
       call exact_sphere(r,theta,phi,exact_sol)
       ! error = error + mesh%elem(i)%volume*norm2(sol(2:4,i)-exact_sol(2:4))**2
       error = error + mesh%elem(i)%volume*(norm2(sol(2:4,i))-norm2(exact_sol(2:4)))**2
       tot_volume = tot_volume + mesh%elem(i)%volume
     end do
 
+    call MPI_ALLREDUCE(MPI_IN_PLACE, error, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+    call MPI_ALLREDUCE(MPI_IN_PLACE, tot_volume, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+    call MPI_ALLREDUCE(MPI_IN_PLACE, n_owned, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+    call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
     error = sqrt(error)
-    print*,(tot_volume/mesh%n_elems)**(1.0_DOUBLE/3.0_DOUBLE), error
+    if (me == 0) print*,(tot_volume/n_owned)**(1.0_DOUBLE/3.0_DOUBLE), error
   end subroutine compute_error_sphere
 
   pure subroutine exact_sphere(r, theta, phi, sol)
@@ -116,11 +125,15 @@ contains
     real(kind=DOUBLE), dimension(4, mesh%n_elems), intent(in) :: sol
 
     integer :: i
+    integer(kind=ENTIER) :: n_owned, mpi_ierr, me
     real(kind=DOUBLE) :: r, theta, error, exact_sol(4), tot_volume
 
     error = 0.0_DOUBLE
     tot_volume = 0.0_DOUBLE
+    n_owned = 0
     do i=1,mesh%n_elems
+      if (mesh%elem(i)%is_ghost) cycle
+      n_owned = n_owned + 1
       r = sqrt(mesh%elem(i)%coord(2)**2 + mesh%elem(i)%coord(1)**2)
       theta = atan2(mesh%elem(i)%coord(2), mesh%elem(i)%coord(1))
       call exact_cyl(r,theta,exact_sol)
@@ -128,8 +141,12 @@ contains
       tot_volume = tot_volume + mesh%elem(i)%volume
     end do
 
+    call MPI_ALLREDUCE(MPI_IN_PLACE, error, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+    call MPI_ALLREDUCE(MPI_IN_PLACE, tot_volume, 1, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+    call MPI_ALLREDUCE(MPI_IN_PLACE, n_owned, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+    call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
     error = sqrt(error)
-    print*,(tot_volume/mesh%n_elems)**(1.0_DOUBLE/3.0_DOUBLE), error
+    if (me == 0) print*,(tot_volume/n_owned)**(1.0_DOUBLE/3.0_DOUBLE), error
   end subroutine compute_error_cyl
 
   pure subroutine exact_cyl(r, theta, sol)
@@ -228,6 +245,195 @@ contains
 
     close(vtkout)
   end subroutine write_sol_vtk
+
+  subroutine write_sol_auto(mesh, sol, filename)
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(4, mesh%n_elems), intent(in) :: sol
+    character(len=255), intent(in) :: filename
+
+    integer(kind=ENTIER) :: i, num_procs, me, mpi_ierr, fn
+    character(len=255) :: fvtu, base, rank_char
+
+    call MPI_COMM_SIZE(MPI_COMM_WORLD, num_procs, mpi_ierr)
+    if (num_procs > 1) then
+      ! one VTU piece per rank (ghost cells filtered) and a PVTU written by rank 0
+      call MPI_COMM_RANK(MPI_COMM_WORLD, me, mpi_ierr)
+      base = filename(1:index(filename, ".vtk", back=.true.)-1)
+      write(rank_char, *) me
+      call write_sol_vtu(mesh, sol, trim(adjustl(rank_char))//"_"//trim(base)//".vtu")
+      if (me == 0) then
+        open(newunit=fn, file=trim(base)//".pvtu")
+        write(fn, *) "<VTKFile type='PUnstructuredGrid' version='0.1' byte_order='LittleEndian' header_type='UInt64'>"
+        write(fn, *) "<PUnstructuredGrid GhostLevel='0'>"
+        write(fn, *) "<PPoints><PDataArray type='Float64' Name='Points' NumberOfComponents='3'/></PPoints>"
+        write(fn, *) "<PCells>"
+        write(fn, *) "<PDataArray type='Int64' Name='connectivity' NumberOfComponents='1'/>"
+        write(fn, *) "<PDataArray type='Int64' Name='offsets' NumberOfComponents='1'/>"
+        write(fn, *) "<PDataArray type='UInt8' Name='types' NumberOfComponents='1'/>"
+        write(fn, *) "</PCells>"
+        write(fn, *) "<PPointData>"
+        write(fn, *) "<PDataArray type='Float64' Name='Vorticity' NumberOfComponents='3'/>"
+        write(fn, *) "<PDataArray type='Float64' Name='Divergence' NumberOfComponents='1'/>"
+        write(fn, *) "</PPointData>"
+        write(fn, *) "<PCellData>"
+        write(fn, *) "<PDataArray type='Float64' Name='Pressure' NumberOfComponents='1'/>"
+        write(fn, *) "<PDataArray type='Float64' Name='Velocity' NumberOfComponents='3'/>"
+        write(fn, *) "</PCellData>"
+        do i = 0, num_procs-1
+          write(rank_char, *) i
+          write(fn, *) "<Piece Source='"//trim(adjustl(rank_char))//"_"//trim(base)//".vtu'/>"
+        end do
+        write(fn, *) "</PUnstructuredGrid>"
+        write(fn, *) "</VTKFile>"
+        close(fn)
+      end if
+      call MPI_BARRIER(MPI_COMM_WORLD, mpi_ierr)
+      return
+    end if
+
+    ! Legacy VTK knows tet/hex/prism/pyramid only; any other cell (polyhedra) goes to VTU
+    do i = 1, mesh%n_elems
+      if (mesh%elem(i)%elem_kind < 4 .or. mesh%elem(i)%elem_kind > 7) then
+        fvtu = filename(1:index(filename, ".vtk", back=.true.)-1)//".vtu"
+        call write_sol_vtu(mesh, sol, fvtu)
+        return
+      end if
+    end do
+    call write_sol_vtk(mesh, sol, filename)
+  end subroutine write_sol_auto
+
+  subroutine write_sol_vtu(mesh, sol, filename)
+    use mesh2d_geometry_module, only: mesh_is_2d
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(4, mesh%n_elems), intent(in) :: sol
+    character(len=*), intent(in) :: filename
+
+    ! Geometry block copied from ns_io_module%write_sol_vtu (every cell written as a polyhedron)
+    integer(kind=ENTIER) :: fn, i, j, k, s, id_face, n_interior_elems, n_interior_vert
+    integer(kind=ENTIER), dimension(:), allocatable :: id_vert_no_ghost, local_id
+    real(kind=DOUBLE), dimension(3, mesh%n_vert) :: vorticity
+    real(kind=DOUBLE), dimension(mesh%n_vert) :: divergence
+    real(kind=DOUBLE) :: vorticity_norm, divergence_norm
+
+    allocate(id_vert_no_ghost(mesh%n_vert))
+    id_vert_no_ghost = 0
+    n_interior_vert = 0
+    do i = 1, mesh%n_vert
+      if (.not. mesh%vert(i)%is_ghost) then
+        n_interior_vert = n_interior_vert + 1
+        id_vert_no_ghost(i) = n_interior_vert
+      end if
+    end do
+    n_interior_elems = count(.not. mesh%elem(1:mesh%n_elems)%is_ghost)
+
+    open(newunit=fn, file=trim(adjustl(filename)))
+    write(fn, *) "<VTKFile type='UnstructuredGrid' version='1.0' &
+      &byte_order='LittleEndian' header_type='UInt64'>"
+    write(fn, *) "<UnstructuredGrid>\n<Piece NumberOfPoints='", n_interior_vert, &
+      &"' NumberOfCells='", n_interior_elems, "'>"
+
+    write(fn, *) "<Points>"
+    write(fn, *) " <DataArray type='Float64' Name='Points' NumberOfComponents='3' format='ascii'>"
+    do i = 1, mesh%n_vert
+      if (.not. mesh%vert(i)%is_ghost) write(fn, *) mesh%vert(i)%coord(:)
+    end do
+    write(fn, *) "</DataArray>"
+    write(fn, *) "</Points>"
+
+    write(fn, *) "<Cells>"
+    write(fn, *) "<DataArray type='Int64' Name='connectivity' format='ascii'>"
+    do i = 1, mesh%n_elems
+      if (.not. mesh%elem(i)%is_ghost) write(fn, *) id_vert_no_ghost(mesh%elem(i)%vert) - 1
+    end do
+    write(fn, *) "</DataArray>"
+    write(fn, *) "<DataArray type='Int64' Name='offsets' format='ascii'>"
+    s = 0
+    do i = 1, mesh%n_elems
+      if (.not. mesh%elem(i)%is_ghost) then
+        s = s + mesh%elem(i)%n_vert
+        write(fn, *) s
+      end if
+    end do
+    write(fn, *) "</DataArray>"
+    ! native 2D mesh: polygons (7) from the cell vertex loop, no face lists
+    if (mesh_is_2d(mesh)) then
+      write(fn, *) "<DataArray type='UInt8' Name='types' format='ascii'>"
+      do i = 1, mesh%n_elems
+        if (.not. mesh%elem(i)%is_ghost) write(fn, *) 7
+      end do
+      write(fn, *) "</DataArray>"
+    else
+      write(fn, *) "<DataArray type='UInt8' Name='types' format='ascii'>"
+      do i = 1, mesh%n_elems
+        if (.not. mesh%elem(i)%is_ghost) write(fn, *) 42 !Type for polyhedra
+      end do
+      write(fn, *) "</DataArray>"
+      write(fn, *) "<DataArray type='Int64' Name='faces' format='ascii'>"
+      do i = 1, mesh%n_elems
+        if (.not. mesh%elem(i)%is_ghost) then
+          write(fn, *) mesh%elem(i)%n_faces
+          do j = 1, mesh%elem(i)%n_faces
+            id_face = mesh%elem(i)%face(j)
+            allocate(local_id(mesh%face(id_face)%n_vert))
+            do k = 1, mesh%face(id_face)%n_vert
+              local_id(k) = id_vert_no_ghost(mesh%face(id_face)%vert(k))
+            end do
+            write(fn, *) mesh%face(id_face)%n_vert, local_id - 1
+            deallocate(local_id)
+          end do
+        end if
+      end do
+      write(fn, *) "</DataArray>"
+      write(fn, *) "<DataArray type='Int64' Name='faceoffsets' format='ascii'>"
+      s = 0
+      do i = 1, mesh%n_elems
+        if (.not. mesh%elem(i)%is_ghost) then
+          do j = 1, mesh%elem(i)%n_faces
+            s = s + mesh%face(mesh%elem(i)%face(j))%n_vert + 1
+          end do
+          s = s + 1
+          write(fn, *) s
+        end if
+      end do
+      write(fn, *) "</DataArray>"
+    end if
+    write(fn, *) "</Cells>"
+
+    call compute_operators(mesh, sol, vorticity, vorticity_norm, divergence, divergence_norm)
+    write(fn, *) "<PointData>"
+    write(fn, *) "<DataArray type='Float64' Name='Vorticity' NumberOfComponents='3' format='ascii'>"
+    do i = 1, mesh%n_vert
+      if (.not. mesh%vert(i)%is_ghost) write(fn, *) vorticity(:, i)
+    end do
+    write(fn, *) "</DataArray>"
+    write(fn, *) "<DataArray type='Float64' Name='Divergence' format='ascii'>"
+    do i = 1, mesh%n_vert
+      if (.not. mesh%vert(i)%is_ghost) write(fn, *) divergence(i)
+    end do
+    write(fn, *) "</DataArray>"
+    write(fn, *) "</PointData>"
+
+    write(fn, *) "<CellData>"
+    write(fn, *) "<DataArray type='Float64' Name='Pressure' format='ascii'>"
+    do i = 1, mesh%n_elems
+      if (.not. mesh%elem(i)%is_ghost) write(fn, *) sol(1, i)
+    end do
+    write(fn, *) "</DataArray>"
+    write(fn, *) "<DataArray type='Float64' Name='Velocity' NumberOfComponents='3' format='ascii'>"
+    do i = 1, mesh%n_elems
+      if (.not. mesh%elem(i)%is_ghost) write(fn, *) sol(2:4, i)
+    end do
+    write(fn, *) "</DataArray>"
+    write(fn, *) "</CellData>"
+    write(fn, *) "</Piece>"
+    write(fn, *) "</UnstructuredGrid>"
+    write(fn, *) "</VTKFile>"
+    close(fn)
+  end subroutine write_sol_vtu
 
   pure subroutine rotate(v, n1, forward)
     implicit none
@@ -417,9 +623,9 @@ contains
             id_sub_face = mesh%sub_elem(id_sub_elem)%sub_face(k)
             id_face = mesh%sub_face(id_sub_face)%mesh_face
             if( mesh%sub_face(id_sub_face)%left_elem_neigh == id_elem ) then
-              Npcf = Npcf + mesh%sub_face(id_sub_face)%area*mesh%face(id_face)%norm
+              Npcf = Npcf + mesh%sub_face(id_sub_face)%area*mesh%sub_face(id_sub_face)%norm
             else
-              Npcf = Npcf - mesh%sub_face(id_sub_face)%area*mesh%face(id_face)%norm
+              Npcf = Npcf - mesh%sub_face(id_sub_face)%area*mesh%sub_face(id_sub_face)%norm
             end if
           end do
 

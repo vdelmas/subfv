@@ -3,8 +3,29 @@ cmake_minimum_required(VERSION 3.20)
 project(subfv Fortran)
 
 find_package(MPI REQUIRED)
-find_package(BLAS REQUIRED)
-find_package(LAPACK REQUIRED)
+
+# BLAS/LAPACK : OpenBLAS s il est trouve (OPENBLAS_ROOT, environnement, ~/opt/openblas
+# ou LD_LIBRARY_PATH, ex. module Openblas), sinon la BLAS/LAPACK generique du systeme.
+if(NOT OPENBLAS_ROOT)
+  if(DEFINED ENV{OPENBLAS_ROOT})
+    set(OPENBLAS_ROOT "$ENV{OPENBLAS_ROOT}")
+  else()
+    set(OPENBLAS_ROOT "$ENV{HOME}/opt/openblas")
+  endif()
+endif()
+list(APPEND CMAKE_PREFIX_PATH ${OPENBLAS_ROOT})
+set(BLA_VENDOR OpenBLAS)
+find_package(BLAS QUIET)
+find_package(LAPACK QUIET)
+if(BLAS_FOUND AND LAPACK_FOUND)
+  message(STATUS "subfv: BLAS/LAPACK = OpenBLAS (${BLAS_LIBRARIES})")
+else()
+  unset(BLA_VENDOR)
+  find_package(BLAS REQUIRED)
+  find_package(LAPACK REQUIRED)
+  message(WARNING "subfv: OpenBLAS not found (OPENBLAS_ROOT=${OPENBLAS_ROOT}), using the "
+    "generic BLAS/LAPACK (${BLAS_LIBRARIES}): the NS nodal algebra can be 2-4x slower")
+endif()
 
 # ── Core library (partagée par tous les targets) ───────────────────────────────
 add_library(core STATIC
@@ -16,6 +37,7 @@ add_library(core STATIC
   src/mesh/mesh_reading_module.F90
   src/mesh/mesh_geometry_module.F90
   src/mesh/mesh_connectivity_module.F90
+  src/mesh2d/mesh2d_geometry_module.F90
   src/linear_algebra/sparse_csr_linear_module.F90
   src/linear_algebra/sparse_bcsr_linear_module.F90
   src/linear_algebra/sparse_linear_module.F90
@@ -29,32 +51,50 @@ target_include_directories(core PUBLIC ${CMAKE_BINARY_DIR}/mod/core)
 # ── Parallel CGNS reading + in-code partitioning (src/partition/) ─────────────
 # A .cgns meshfile is then read block-wise by every rank, partitioned
 # (ParMETIS) and given its node-based ghost layer in the code itself, with
-# no subfv-gmsh pre-partitioning. Needs CGNS built on parallel HDF5 and,
-# optionally, ParMETIS (otherwise only SUBFV_PARTITIONER=block is available).
+# no subfv-gmsh pre-partitioning. Needs CGNS built on parallel HDF5 and ParMETIS.
 option(SUBFV_ENABLE_CGNS "Read .cgns meshes in parallel with in-code partitioning" ON)
 if(SUBFV_ENABLE_CGNS)
-  set(CGNS_ROOT "$ENV{HOME}/opt/cgns" CACHE PATH "CGNS install prefix")
-  set(HDF5_ROOT "$ENV{HOME}/opt/hdf5" CACHE PATH "HDF5 (parallel) install prefix")
-  set(PARMETIS_ROOT "$ENV{HOME}/opt/parmetis" CACHE PATH "ParMETIS/METIS/GKlib install prefix")
-  find_library(CGNS_LIBRARY cgns HINTS ${CGNS_ROOT}/lib)
+  # Prefixes pris dans l ENVIRONNEMENT quand il les fournit (module de cluster,
+  # variable exportee), sinon ~/opt. Aucun chemin n est impose : le meme arbre se
+  # configure en local et sur un cluster sans -D.
+  foreach(dep CGNS HDF5 PARMETIS)
+    if(NOT ${dep}_ROOT)
+      string(TOLOWER ${dep} dep_lc)
+      # HDF5_ROOT_DIR est la variable du module hdf5 de Curta ; HDF5_DIR celle d autres sites.
+      foreach(var ${dep}_ROOT ${dep}_ROOT_DIR ${dep}_DIR)
+        if(NOT ${dep}_ROOT AND DEFINED ENV{${var}})
+          set(${dep}_ROOT "$ENV{${var}}")
+        endif()
+      endforeach()
+      if(NOT ${dep}_ROOT)
+        set(${dep}_ROOT "$ENV{HOME}/opt/${dep_lc}")
+      endif()
+    endif()
+  endforeach()
+  find_library(CGNS_LIBRARY cgns HINTS ${CGNS_ROOT}/lib ${CGNS_ROOT}/lib64)
   find_path(CGNS_MOD_DIR cgns.mod HINTS ${CGNS_ROOT}/include)
-  find_library(HDF5_C_LIBRARY hdf5 HINTS ${HDF5_ROOT}/lib NO_DEFAULT_PATH)
-  if(NOT CGNS_LIBRARY OR NOT CGNS_MOD_DIR OR NOT HDF5_C_LIBRARY)
-    message(WARNING "subfv: CGNS/HDF5 not found (CGNS_ROOT=${CGNS_ROOT}, HDF5_ROOT=${HDF5_ROOT}): "
-      "building WITHOUT the parallel .cgns reader (.msh + subfv-gmsh only)")
-    set(SUBFV_ENABLE_CGNS OFF)
+  # Pas de NO_DEFAULT_PATH : HDF5 vient souvent d un module ou du systeme, et le
+  # HINTS ne doit pas devenir une interdiction de chercher ailleurs.
+  find_library(HDF5_C_LIBRARY hdf5 HINTS ${HDF5_ROOT}/lib ${HDF5_ROOT}/lib64)
+  # Le lecteur .cgns est PARALLELE. Sans NO_DEFAULT_PATH on peut tomber sur le
+  # HDF5 du systeme, qui est souvent SEQUENTIEL : on exige donc H5_HAVE_PARALLEL
+  # plutot que de lier en silence une bibliotheque qui ne convient pas.
+  set(HDF5_IS_PARALLEL OFF)
+  if(HDF5_C_LIBRARY)
+    get_filename_component(_h5dir "${HDF5_C_LIBRARY}" DIRECTORY)
+    find_path(HDF5_CONF_DIR
+      NAMES H5pubconf.h H5pubconf-64.h
+      HINTS ${HDF5_ROOT}/include "${_h5dir}/../include" /usr/include)
+    foreach(_h5conf H5pubconf.h H5pubconf-64.h)
+      if(NOT HDF5_IS_PARALLEL AND HDF5_CONF_DIR AND EXISTS "${HDF5_CONF_DIR}/${_h5conf}")
+        file(STRINGS "${HDF5_CONF_DIR}/${_h5conf}" _h5par
+             REGEX "define[ \t]+H5_HAVE_PARALLEL[ \t]+1")
+        if(_h5par)
+          set(HDF5_IS_PARALLEL ON)
+        endif()
+      endif()
+    endforeach()
   endif()
-endif()
-if(SUBFV_ENABLE_CGNS)
-  target_sources(core PRIVATE
-    src/partition/dist_utils_module.F90
-    src/partition/cgns_dist_read_module.F90
-    src/partition/dist_mesh_module.F90
-  )
-  target_include_directories(core PUBLIC ${CGNS_MOD_DIR})
-  target_compile_definitions(core PRIVATE SUBFV_HAVE_CGNS)
-  target_link_libraries(core PUBLIC ${CGNS_LIBRARY} ${HDF5_C_LIBRARY})
-
   find_library(PARMETIS_LIBRARY parmetis HINTS ${PARMETIS_ROOT}/lib NO_DEFAULT_PATH)
   find_library(METIS_LIBRARY metis HINTS ${PARMETIS_ROOT}/lib NO_DEFAULT_PATH)
   find_library(GKLIB_LIBRARY GKlib HINTS ${PARMETIS_ROOT}/lib NO_DEFAULT_PATH)
@@ -69,18 +109,39 @@ if(SUBFV_ENABLE_CGNS)
       set(PARMETIS_LIBRARY PARMETIS_LIBRARY-NOTFOUND)
     endif()
   endif()
-  if(PARMETIS_LIBRARY AND METIS_LIBRARY)
-    target_compile_definitions(core PRIVATE SUBFV_HAVE_PARMETIS)
-    target_link_libraries(core PUBLIC ${PARMETIS_LIBRARY} ${METIS_LIBRARY})
-    if(GKLIB_LIBRARY)
-      target_link_libraries(core PUBLIC ${GKLIB_LIBRARY})
+  if(NOT CGNS_LIBRARY OR NOT CGNS_MOD_DIR OR NOT HDF5_C_LIBRARY OR NOT HDF5_IS_PARALLEL
+     OR NOT PARMETIS_LIBRARY OR NOT METIS_LIBRARY)
+    if(NOT PARMETIS_LIBRARY OR NOT METIS_LIBRARY)
+      message(WARNING "subfv: ParMETIS not found (PARMETIS_ROOT=${PARMETIS_ROOT}): "
+        "building WITHOUT the parallel .cgns reader (.msh + subfv-gmsh only)")
+    elseif(HDF5_C_LIBRARY AND NOT HDF5_IS_PARALLEL)
+      message(WARNING "subfv: HDF5 found (${HDF5_C_LIBRARY}) but NOT parallel: "
+        "building WITHOUT the parallel .cgns reader. Load a parallel HDF5 module "
+        "(it exports HDF5_ROOT_DIR) or pass -DHDF5_ROOT=<prefix>.")
+    else()
+      message(WARNING "subfv: CGNS/HDF5 not found (CGNS_ROOT=${CGNS_ROOT}, HDF5_ROOT=${HDF5_ROOT}): "
+        "building WITHOUT the parallel .cgns reader (.msh + subfv-gmsh only)")
     endif()
-    # the static ParMETIS archive needs the C MPI library, placed after it (--as-needed)
-    target_link_libraries(core PUBLIC ${MPI_mpi_LIBRARY})
-    message(STATUS "subfv: CGNS reader with ParMETIS partitioning")
-  else()
-    message(STATUS "subfv: CGNS reader without ParMETIS (block partition only)")
+    set(SUBFV_ENABLE_CGNS OFF)
   endif()
+endif()
+if(SUBFV_ENABLE_CGNS)
+  target_sources(core PRIVATE
+    src/partition/dist_utils_module.F90
+    src/partition/cgns_dist_read_module.F90
+    src/partition/dist_mesh_module.F90
+  )
+  target_include_directories(core PUBLIC ${CGNS_MOD_DIR})
+  target_compile_definitions(core PRIVATE SUBFV_HAVE_CGNS)
+  target_link_libraries(core PUBLIC ${CGNS_LIBRARY} ${HDF5_C_LIBRARY})
+
+  target_link_libraries(core PUBLIC ${PARMETIS_LIBRARY} ${METIS_LIBRARY})
+  if(GKLIB_LIBRARY)
+    target_link_libraries(core PUBLIC ${GKLIB_LIBRARY})
+  endif()
+  # the static ParMETIS archive needs the C MPI library, placed after it (--as-needed)
+  target_link_libraries(core PUBLIC ${MPI_mpi_LIBRARY})
+  message(STATUS "subfv: CGNS reader with ParMETIS partitioning")
 endif()
 
 # ── NS library (partagée par subfvns et subfvshear) ───────────────────────────
@@ -93,6 +154,7 @@ add_library(ns STATIC
   src/ns/ns_euler_exact_sol_module.F90
   src/ns/ns_mesh_metric_module.F90
   src/ns/ns_euler_rs_module.F90
+  src/ns/ns_anderson_module.F90
   src/ns/ns_euler_module.F90
   src/ns/ns_diffusion_module.F90
   src/ns/ns_vectorial_diffusion_module.F90
@@ -203,6 +265,16 @@ add_library(silvia STATIC
 target_link_libraries(silvia PUBLIC core arbitrary_high_order ns)
 set_target_properties(silvia PROPERTIES Fortran_MODULE_DIRECTORY ${CMAKE_BINARY_DIR}/mod/silvia)
 target_include_directories(silvia PUBLIC ${CMAKE_BINARY_DIR}/mod/silvia)
+# ── Fast WENO (Euler, flux aux faces) : autonome, ne depend que de core ────────
+add_library(fastweno STATIC
+  src/fastweno/fastweno_data_module.F90
+  src/fastweno/fastweno_recon_module.F90
+  src/fastweno/fastweno_euler_module.F90
+)
+target_link_libraries(fastweno PUBLIC core)
+target_compile_options(fastweno PRIVATE $<$<CONFIG:Release>:-march=x86-64-v3>)
+set_target_properties(fastweno PROPERTIES Fortran_MODULE_DIRECTORY ${CMAKE_BINARY_DIR}/mod/fastweno)
+target_include_directories(fastweno PUBLIC ${CMAKE_BINARY_DIR}/mod/fastweno)
 
 # ── Exécutables ───────────────────────────────────────────────────────────────
 add_executable(subfvns           src/ns/ns_main.F90)
@@ -218,6 +290,7 @@ add_executable(subfvshockadapt   src/shock_adapt/shock_adapt_main.F90)
 add_executable(subfvsilvia       src/silvia/silvia_main.F90)
 add_executable(subfvnssilvia     src/silvia/silvia_ns_main.F90)
 add_executable(subfvsilviaderiv  test_silvia/derivatives_exactness/derivatives_exactness.F90)
+add_executable(subfvfastweno     src/fastweno/fastweno_main.F90)
 
 target_link_libraries(subfvns          ns)
 target_link_libraries(subfvshear       ns)
@@ -234,6 +307,22 @@ target_link_libraries(subfvnssilvia    silvia)
 target_link_libraries(subfvsilviaderiv silvia)
 set_target_properties(subfvsilviaderiv PROPERTIES Fortran_MODULE_DIRECTORY ${CMAKE_BINARY_DIR}/mod/silviaderiv)
 set_target_properties(subfvnssilvia PROPERTIES Fortran_MODULE_DIRECTORY ${CMAKE_BINARY_DIR}/mod/silvia_ns)
+target_link_libraries(subfvfastweno    fastweno)
+foreach(t exactness smooth)   # local tests, not in the repository
+  if(EXISTS ${CMAKE_SOURCE_DIR}/test/fastweno/test_${t}.F90)
+    add_executable(fastweno_test_${t} EXCLUDE_FROM_ALL test/fastweno/test_${t}.F90)
+    target_link_libraries(fastweno_test_${t} fastweno)
+  endif()
+endforeach()
+
+# native 2D meshes (.cgns cell_dim = 2): read + partition + 2D geometry check
+if(SUBFV_ENABLE_CGNS)
+  add_executable(subfvmesh2dtest src/mesh2d/mesh2d_test_main.F90)
+  target_link_libraries(subfvmesh2dtest core)
+  # 2D shallow water (CuteFlow-like) on native 2D CGNS meshes
+  add_executable(subfvswe src/swe/swe_main.F90)
+  target_link_libraries(subfvswe core)
+endif()
 
 install(TARGETS subfvns subfvshear subfvacoustic subfvlagrange subfvgreshoconv subfvrbf subfvale subfvshockadapt subfvsilvia
   RUNTIME DESTINATION bin

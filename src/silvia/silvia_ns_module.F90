@@ -383,7 +383,7 @@ contains
     use ns_euler_recon_module, only: compute_right_state, is_wall
     use ns_euler_rs_module, only: compute_lambdas_and_solve_nodal_velocity, &
       compute_lambdas_and_solve_nodal_velocity_iso, multi_point, three_wave, two_wave, modified_three_wave, &
-      multi_point_ener, compute_lambdas_and_solve_nodal_ener_xq
+      multi_point_ener_silvia, compute_lambdas_and_solve_nodal_ener_xq
     type(mesh_type), intent(in) :: mesh
     real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol, u
     real(kind=DOUBLE), dimension(5, 3, mesh%n_elems), intent(in) :: grad
@@ -497,7 +497,7 @@ contains
         if (is_zface(isf)) cycle   ! as silvia: no in-plane contribution
         vn = 0.0_DOUBLE
         if (.not. is_wall(re)) vn = dot_product(v_vert + dv(:, j), n)
-        call multi_point_ener(w(:, 1, j), w(:, 2, j), n, fl, vn, e_nod(j), lambda(1, j), lambda(2, j), sl, sr)
+        call multi_point_ener_silvia(w(:, 1, j), w(:, 2, j), n, fl, vn, e_nod(j), lambda(1, j), lambda(2, j), sl, sr)
       else if (nodal) then
         vn = 0.0_DOUBLE
         if (.not. is_wall(re)) vn = dot_product(v_vert + dv(:, j), n)
