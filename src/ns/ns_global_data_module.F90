@@ -79,6 +79,9 @@ module ns_global_data_module
   integer, parameter :: SCHEME_MULTI_POINT_ISO      = 2  ! "multi_point_iso"
   integer, parameter :: SCHEME_MULTI_POINT_SPLIT     = 80 ! "multi_point_split": ZB_AM_LVPPP in one pass
   integer, parameter :: SCHEME_MULTI_POINT_SPLIT_ISO = 81 ! "multi_point_split_iso": ZB_AMISO_LVPPP in one pass
+  integer, parameter :: SCHEME_THREE_WAVE_DELLACHERIE = 82 ! "three_wave_dellacherie": Dellacherie low Mach fix on p*
+  integer, parameter :: SCHEME_MULTI_POINT_ISO_DELL = 83 ! "multi_point_iso_dellacherie": theta fix on the nodal velocity jump
+  integer, parameter :: SCHEME_THREE_WAVE_DELL_B = 84 ! "three_wave_dellacherie_b": same, theta = 1 on boundary faces
   integer, parameter :: SCHEME_THREE_WAVE           = 3  ! "three_wave"
   integer, parameter :: SCHEME_TWO_WAVE             = 4  ! "two_wave"
   integer, parameter :: SCHEME_MODIFIED_THREE_WAVE  = 5  ! "modified_three_wave"
@@ -345,8 +348,12 @@ module ns_global_data_module
   real(kind=DOUBLE), dimension(5) :: sol_uniform
   logical :: init_isentropic_vortex = .FALSE.
   logical :: init_gresho = .FALSE.
+  ! Gresho vortex + plane acoustic pulse (Miczek et al. 2015, Bruel et al. 2019), uses gresho_mach
+  logical :: init_gresho_acoustic = .FALSE.
   logical :: init_potential_flow_2d = .FALSE.
   logical :: init_potential_flow_3d = .FALSE.
+  ! Mach of the Gresho vortex, Mach and outer radius of the confined 2D potential flow
+  real(kind=DOUBLE) :: gresho_mach = 1.0e-5_DOUBLE, potflow_mach = 1.0e-4_DOUBLE, potflow_r1 = 5.5_DOUBLE
   logical :: error_2d = .FALSE.
   real(kind=DOUBLE) :: error_2d_h = 0.025_DOUBLE
   logical :: thermal_couette = .false. !Computes error
@@ -434,9 +441,9 @@ contains
       init_uniform, sol_uniform, &
       init_sedov, r_sedov, &
       init_isentropic_vortex, &
-      init_gresho, &
+      init_gresho, init_gresho_acoustic, &
       init_potential_flow_2d, &
-      init_potential_flow_3d, &
+      init_potential_flow_3d, gresho_mach, potflow_mach, potflow_r1, &
       init_kelvin, &
       init_double_mach, &
       init_triple_point, &
@@ -534,6 +541,12 @@ contains
       scheme_id = SCHEME_MULTI_POINT_ENTHALPY
     else if (t == "three_wave_enthalpy2") then
       scheme_id = SCHEME_THREE_WAVE_ENTHALPY2
+    else if (t == "three_wave_dellacherie") then
+      scheme_id = SCHEME_THREE_WAVE_DELLACHERIE
+    else if (t == "multi_point_iso_dellacherie") then
+      scheme_id = SCHEME_MULTI_POINT_ISO_DELL
+    else if (t == "three_wave_dellacherie_b") then
+      scheme_id = SCHEME_THREE_WAVE_DELL_B
     else if (t == "multi_point_ener") then
       scheme_id = SCHEME_MULTI_POINT_ENER
     else if (t == "multi_point_ener_iso") then

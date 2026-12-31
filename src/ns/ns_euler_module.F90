@@ -75,9 +75,15 @@ contains
         call sol_isentropic_vortex(mesh%elem(i)%coord, w, 0.0_DOUBLE)
         sol(:, i) = primit_to_conserv(w)
       end do
+    else if (init_gresho_acoustic) then
+      do i = 1, mesh%n_elems
+        call sol_gresho_mach(mesh%elem(i)%coord, w, gresho_mach)
+        call add_acoustic_pulse(mesh%elem(i)%coord, w, gresho_mach)
+        sol(:, i) = primit_to_conserv(w)
+      end do
     else if (init_gresho) then
       do i = 1, mesh%n_elems
-        call sol_gresho_mach(mesh%elem(i)%coord, w, 1.0e-5_DOUBLE)
+        call sol_gresho_mach(mesh%elem(i)%coord, w, gresho_mach)
         sol(:, i) = primit_to_conserv(w)
       end do
     else if (init_potential_flow_2d) then
@@ -591,7 +597,8 @@ contains
       scheme_id, ener_lambda_pos, ener_internal, ener_pstar, mpp_eps_diag, &
       SCHEME_MULTI_POINT, SCHEME_MULTI_POINT_ISO, SCHEME_MULTI_POINT_PRESSURE, &
       SCHEME_MULTI_POINT_PRESSURE_PH, SCHEME_MULTI_POINT_PRESSURE_SH, SCHEME_MULTI_POINT_PRESSURE_PF, &
-      SCHEME_THREE_WAVE, SCHEME_TWO_WAVE, SCHEME_MODIFIED_THREE_WAVE, &
+      SCHEME_THREE_WAVE, SCHEME_TWO_WAVE, SCHEME_MODIFIED_THREE_WAVE, SCHEME_THREE_WAVE_DELLACHERIE, &
+      SCHEME_MULTI_POINT_ISO_DELL, SCHEME_THREE_WAVE_DELL_B, &
       SCHEME_THREE_WAVE_ENTHALPY, SCHEME_MULTI_POINT_ENTHALPY, SCHEME_THREE_WAVE_ENTHALPY2, &
       SCHEME_MULTI_POINT_VILAR, &
       SCHEME_MULTI_POINT_ENER, SCHEME_MULTI_POINT_ENER_ISO, &
@@ -640,7 +647,11 @@ contains
     real(kind=DOUBLE), dimension(2, nsfn) :: lam_cl, lam_wave
     real(kind=DOUBLE) :: w_ener, ustar_l, ustar_r
     real(kind=DOUBLE), dimension(5) :: u_tmp
+    real(kind=DOUBLE), dimension(3) :: u_bar_dell
+    real(kind=DOUBLE) :: theta_dell, dpl_dell, dpr_dell, vbn_dell
     rse_loc = 0
+    u_bar_dell = 0.0_DOUBLE
+    theta_dell = 1.0_DOUBLE
     ener_eps = .false.
     ener_iso = .false.
     eps_kind = 0
@@ -704,7 +715,7 @@ contains
         vp(:, id_vert) = v_vert
       end if
     case (SCHEME_MULTI_POINT_ISO, SCHEME_MULTI_POINT_ENER_ISO, SCHEME_MULTI_POINT_ENER_V_ISO, &
-        SCHEME_MULTI_POINT_EPS_ISO)
+        SCHEME_MULTI_POINT_EPS_ISO, SCHEME_MULTI_POINT_ISO_DELL)
       lambda(:, :) = 0.0_DOUBLE
       if( mesh%vert(id_vert)%is_bound .and. exclude_bound_vert) then
         v_vert = 0.0_DOUBLE
@@ -713,6 +724,16 @@ contains
         call compute_lambdas_and_solve_nodal_velocity_iso(mesh, id_vert, &
           sol_w_lr, lambda, v_bars, v_vert, p_bound)
         vp(:, id_vert) = v_vert
+        ! Labourasse-type fix: velocity part u_bar of the nodal solve, one theta per node
+        if (scheme_id == SCHEME_MULTI_POINT_ISO_DELL) then
+          call nodal_velocity_part_iso(mesh, id_vert, sol_w_lr, lambda, u_bar_dell)
+          theta_dell = 0.0_DOUBLE
+          do j = 1, nsfn
+            theta_dell = max(theta_dell, norm2(sol_w_lr(2:4, 1, j))/sound_speed_w(sol_w_lr(:, 1, j)), &
+              norm2(sol_w_lr(2:4, 2, j))/sound_speed_w(sol_w_lr(:, 2, j)))
+          end do
+          theta_dell = min(1.0_DOUBLE, theta_dell)
+        end if
       end if
     case (SCHEME_MULTI_POINT_VILAR)
       sol_p_vilar = 0.0_DOUBLE
@@ -1482,9 +1503,70 @@ contains
           mesh%sub_face(id_sub_face)%norm, lr_flux_3w(:, :, j), sl, sr)
         lr_flux(:, :, j) = warea(j) * lr_flux(:, :, j) &
           + (1.0_DOUBLE - warea(j)) * lr_flux_3w(:, :, j)
+      case (SCHEME_MULTI_POINT_ISO_DELL)
+        ! multi_point_iso with p*_s shifted by (1 - theta) lambda_s (u_bar.n - v_s), blended with three_wave_dellacherie
+        if( mesh%vert(id_vert)%is_bound .and. exclude_bound_vert) then
+          call two_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
+            mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), sl, sr)
+        else
+          if (is_wall(re) ) then
+            call multi_point(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
+              mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), 0.0_DOUBLE, &
+              lambda(1, j), lambda(2, j), sl, sr)
+          else if (re <= 0) then
+            ! theta = 1 on boundary faces (default): no shift of the star pressures
+            call multi_point(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
+              mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), &
+              dot_product(v_vert, mesh%sub_face(id_sub_face)%norm), &
+              lambda(1, j), lambda(2, j), sl, sr)
+          else
+            vbn_dell = dot_product(u_bar_dell, mesh%sub_face(id_sub_face)%norm)
+            dpl_dell = (1.0_DOUBLE - theta_dell)*lambda(1, j)* &
+              (vbn_dell - dot_product(sol_w_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm))
+            dpr_dell = -(1.0_DOUBLE - theta_dell)*lambda(2, j)* &
+              (vbn_dell - dot_product(sol_w_lr(2:4, 2, j), mesh%sub_face(id_sub_face)%norm))
+            call multi_point(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
+              mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), &
+              dot_product(v_vert, mesh%sub_face(id_sub_face)%norm), &
+              lambda(1, j), lambda(2, j), sl, sr)
+            ! the shifted star pressures enter the left and right fluxes in full (as in three_wave_dellacherie)
+            vbn_dell = dot_product(v_vert, mesh%sub_face(id_sub_face)%norm)
+            lr_flux(2:4, 1, j) = lr_flux(2:4, 1, j) + dpl_dell*mesh%sub_face(id_sub_face)%norm
+            lr_flux(5, 1, j) = lr_flux(5, 1, j) + dpl_dell*vbn_dell
+            lr_flux(2:4, 2, j) = lr_flux(2:4, 2, j) - dpr_dell*mesh%sub_face(id_sub_face)%norm
+            lr_flux(5, 2, j) = lr_flux(5, 2, j) - dpr_dell*vbn_dell
+          end if
+        end if
+        if (re <= 0) then
+          call three_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
+            mesh%sub_face(id_sub_face)%norm, lr_flux_3w(:, :, j), sl, sr)
+        else
+          call three_wave_dellacherie(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
+            mesh%sub_face(id_sub_face)%norm, lr_flux_3w(:, :, j), sl, sr)
+        end if
+        lr_flux(:, :, j) = warea(j) * lr_flux(:, :, j) &
+          + (1.0_DOUBLE - warea(j)) * lr_flux_3w(:, :, j)
       case (SCHEME_THREE_WAVE)
         call three_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
           mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), sl, sr)
+      case (SCHEME_THREE_WAVE_DELLACHERIE)
+        ! theta = 1 on boundary faces (default): the correction there makes the boundary reflective
+        if (re <= 0) then
+          call three_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
+            mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), sl, sr)
+        else
+          call three_wave_dellacherie(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
+            mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), sl, sr)
+        end if
+      case (SCHEME_THREE_WAVE_DELL_B)
+        ! diagnostic: no low Mach correction on boundary faces (full acoustic damping at the boundary)
+        if (re <= 0) then
+          call three_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
+            mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), sl, sr)
+        else
+          call three_wave_dellacherie(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
+            mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), sl, sr)
+        end if
       case (SCHEME_TWO_WAVE)
         call two_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
           mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), sl, sr)
@@ -1624,6 +1706,11 @@ contains
     real(kind=DOUBLE), dimension(5) :: sp, sol_p, f_l, f_r, su
     real(kind=DOUBLE), dimension(5, 2) :: lr_flux
     real(kind=DOUBLE) :: dnum, spos, sw, sv, sa, ch, pf, dpj, dp, dj, la, ln, p, sg, v, ts, ps_s, e, lambda, sl, sr
+    ! dwid : widening of every pocket of the node that makes U_p admissible (positivity), qa qb qc : its quadratic
+    real(kind=DOUBLE) :: dwid, qa, qb, qc, dlt
+    integer(kind=ENTIER) :: iw
+    logical :: raised
+    integer(kind=ENTIER), save :: n_widen = 0
 
     if (nsfn > nmx) then
       print *, 'compute_split_v103_around_vert : node', id_vert, 'has', nsfn, 'sub-faces, capacity', nmx
@@ -1723,8 +1810,11 @@ contains
       end do
     end do
 
-    ! star velocities and nodal star pressure of each sub-face
     vn0(:, 1:nsfn) = vn(:, 1:nsfn)
+    dwid = 0.0_DOUBLE
+    do iw = 1, 50
+    ! star velocities and nodal star pressure of each sub-face
+    vn(:, 1:nsfn) = vn0(:, 1:nsfn)
     pn = 0.0_DOUBLE
     do j = 1, nsfn
       if (zface(j)) cycle
@@ -1765,8 +1855,8 @@ contains
         + 2.0_DOUBLE*abs(sol_w_lr(5, 2, j) - sol_w_lr(5, 1, j))/(lam(1, j) + lam(2, j))
       mu(j) = max(0.0_DOUBLE, mu(j) - ch)
       lp(j) = lp(j) - mu(j)
-      wl(j) = sign(mu(j), vn(1, j) + vn(2, j)) - lp(j)
-      wr(j) = sign(mu(j), vn(1, j) + vn(2, j)) + lp(j)
+      wl(j) = sign(mu(j), vn(1, j) + vn(2, j)) - lp(j) - dwid
+      wr(j) = sign(mu(j), vn(1, j) + vn(2, j)) + lp(j) + dwid
       ! nodal state U_p : conservation over the pockets of the node, with the work p* (v*_l - v*_r)
       ! mirrored node : a wall pocket and its mirror image count once
       ch = merge(0.5_DOUBLE, 1.0_DOUBLE, wall(j))
@@ -1776,6 +1866,40 @@ contains
       sa = sa + ch*area(j)
       sv = sv + ch*area(j)*(abs(vn(1, j)) + abs(vn(2, j)) + abs(wl(j)) + abs(wr(j)))
       sp(5) = sp(5) + ch*area(j)*pn(j)*(vn(1, j) - vn(2, j))
+    end do
+    ! positivity of U_p = sp/sw (rho > 0 by the ordering) : if rho e - |rho u|^2/(2 rho) <= 0, widen every pocket by
+    ! dlt, U_p = (sp + dlt su)/(sw + 2 dlt sa) ; rho eps (sp + dlt su) rho = qa dlt^2 + qb dlt + qc, qa > 0 (su admissible)
+    ! fan ordering S_l <= wl, wr <= S_r with the pockets actually used (dwid > 0 or raised impedances)
+    raised = .false.
+    if (dwid > 0.0_DOUBLE) then
+      do j = 1, nsfn
+        if (.not. inner(j)) cycle
+        ln = sol_w_lr(1, 1, j)*(vn0(1, j) - wl(j))
+        if (ln > lam(1, j)*(1.0_DOUBLE + 1e-10_DOUBLE)) then
+          lam(1, j) = ln; raised = .true.
+        end if
+        ln = sol_w_lr(1, 2, j)*(wr(j) - vn0(2, j))
+        if (ln > lam(2, j)*(1.0_DOUBLE + 1e-10_DOUBLE)) then
+          lam(2, j) = ln; raised = .true.
+        end if
+      end do
+    end if
+    if (raised) then
+      if (iw == 50) error stop 'multi_point_split : pocket widening did not converge'
+      cycle
+    end if
+    if (.not. (sw > 1e-10_DOUBLE*sv)) exit
+    qc = sp(5)*sp(1) - 0.5_DOUBLE*dot_product(sp(2:4), sp(2:4))
+    if (qc > 1e-12_DOUBLE*sp(1)*sp(5) .and. sp(1) > 0.0_DOUBLE) exit
+    qa = su(5)*su(1) - 0.5_DOUBLE*dot_product(su(2:4), su(2:4))
+    qb = sp(5)*su(1) + su(5)*sp(1) - dot_product(sp(2:4), su(2:4))
+    ! largest root, then a margin of 1 % of the total widening (raising the impedances shifts the root slightly)
+    dlt = (-qb + sqrt(max(0.0_DOUBLE, qb*qb - 4.0_DOUBLE*qa*qc)))/(2.0_DOUBLE*qa)
+    dlt = max(dlt, 0.0_DOUBLE) + 1e-2_DOUBLE*(dwid + max(dlt, 0.0_DOUBLE)) + 1e-12_DOUBLE*sv/max(sa, 1e-300_DOUBLE)
+    dwid = dwid + dlt
+    n_widen = n_widen + 1
+    if (iand(n_widen, n_widen - 1) == 0) print *, 'multi_point_split : pocket widened for positivity,', n_widen, 'times'
+    if (iw == 50) error stop 'multi_point_split : pocket widening did not converge'
     end do
     sol_p = 0.0_DOUBLE
     if (sw > 0.0_DOUBLE) sol_p = sp/sw

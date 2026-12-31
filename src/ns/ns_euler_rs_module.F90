@@ -89,6 +89,45 @@ contains
     lr_flux(:, 2) = -lr_flux(:, 1)
   end subroutine three_wave
 
+  ! three_wave with Dellacherie's low Mach fix (JCP 2010): p* = pbar - theta*Z*(vn_r - vn_l) in momentum and energy,
+  ! Z = lam_l lam_r/(lam_l + lam_r), theta = min(1, max(|u_l|/a_l, |u_r|/a_r)).
+  subroutine three_wave_dellacherie(sol_w_l, sol_w_r, n, lr_flux, sl, sr)
+    implicit none
+
+    real(kind=DOUBLE), dimension(5), intent(in) :: sol_w_l, sol_w_r
+    real(kind=DOUBLE), dimension(3), intent(in) :: n
+    real(kind=DOUBLE), dimension(5, 2), intent(inout) :: lr_flux
+    real(kind=DOUBLE), intent(inout) :: sl, sr
+
+    real(kind=DOUBLE) :: rhol, rhor, vn_l, vn_r, pl, pr, al, ar
+    real(kind=DOUBLE) :: lambda_l, lambda_r, z, v_et, theta, dp
+
+    call three_wave(sol_w_l, sol_w_r, n, lr_flux, sl, sr)
+
+    rhol = sol_w_l(1)
+    vn_l = dot_product(sol_w_l(2:4), n)
+    pl = sol_w_l(5)
+    al = sound_speed_w(sol_w_l)
+    rhor = sol_w_r(1)
+    vn_r = dot_product(sol_w_r(2:4), n)
+    pr = sol_w_r(5)
+    ar = sound_speed_w(sol_w_r)
+
+    ! same impedances and contact velocity as three_wave
+    lambda_l = max(al*rhol, sqrt(rhol*max(0.0_DOUBLE, pr - pl)), -rhol*(vn_r - vn_l))
+    lambda_r = max(ar*rhor, sqrt(rhor*max(0.0_DOUBLE, pl - pr)), -rhor*(vn_r - vn_l))
+    v_et = (lambda_l*vn_l + lambda_r*vn_r - (pr - pl))/(lambda_r + lambda_l)
+    z = lambda_l*lambda_r/(lambda_l + lambda_r)
+
+    theta = min(1.0_DOUBLE, max(norm2(sol_w_l(2:4))/al, norm2(sol_w_r(2:4))/ar))
+    ! pressure added back: (1 - theta) times the velocity-jump part of p*
+    dp = (1.0_DOUBLE - theta)*z*(vn_r - vn_l)
+
+    lr_flux(2:4, 1) = lr_flux(2:4, 1) + dp*n
+    lr_flux(5, 1) = lr_flux(5, 1) + dp*v_et
+    lr_flux(:, 2) = -lr_flux(:, 1)
+  end subroutine three_wave_dellacherie
+
   ! Reference:
   !   L. Tallois, "Enthalpy preserving Simple Riemann solvers for steady hypersonic flows",
   !   CEA-CESTA preprint, June 2026 (papers/talois.pdf), section 5.
@@ -560,6 +599,7 @@ contains
 
     lr_flux(:, 2) = -lr_flux(:, 2)
   end subroutine multi_point
+
 
   ! Eulerian port of the Lagrangian 'vp_pp_ep' scheme in the multi_point form (Vincent's
   ! specification): the Euler flux in each star region is
@@ -1120,6 +1160,54 @@ contains
       end if
     end do
   end subroutine compute_lambdas_and_solve_nodal_velocity_iso
+
+  ! Velocity part of the nodal solve of multi_point_iso with the final lambdas: the same system with
+  ! the pressures removed, sum (lam_l + lam_r) (u.n) n = sum (lam_l vn_l + lam_r vn_r) n.
+  subroutine nodal_velocity_part_iso(mesh, id_vert, sol_w_lr, lambda, u_bar)
+    use ns_global_data_module, only: bc_style
+    use linear_solver_module
+    implicit none
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), intent(in) :: id_vert
+    real(kind=DOUBLE), dimension(5, 2, mesh%vert(id_vert)%n_sub_faces_neigh), intent(in) :: sol_w_lr
+    real(kind=DOUBLE), dimension(2, mesh%vert(id_vert)%n_sub_faces_neigh), intent(in) :: lambda
+    real(kind=DOUBLE), dimension(3), intent(out) :: u_bar
+    integer(kind=ENTIER) :: j, id_sub_face, re
+    real(kind=DOUBLE) :: vn_l, vn_r, pb
+    real(kind=DOUBLE), dimension(3) :: Rp, Bp, n
+    real(kind=DOUBLE), dimension(3, 3) :: mat
+
+    Bp = wall_normal(mesh, id_vert)
+    mat = 0.0_DOUBLE
+    Rp = 0.0_DOUBLE
+    do j = 1, mesh%vert(id_vert)%n_sub_faces_neigh
+      id_sub_face = mesh%vert(id_vert)%sub_face_neigh(j)
+      re = mesh%face(mesh%sub_face(id_sub_face)%mesh_face)%right_neigh
+      n = mesh%sub_face(id_sub_face)%norm
+      vn_l = dot_product(sol_w_lr(2:4, 1, j), n)
+      vn_r = dot_product(sol_w_lr(2:4, 2, j), n)
+      if (is_wall(re)) then
+        if (bc_style == 0 .or. bc_style == 2) mat = mat + (lambda(1, j) + lambda(2, j))*tensor_product_3(n, n)
+        if (bc_style == 0) Rp = Rp + (lambda(1, j)*vn_l + lambda(2, j)*vn_r)*n
+      else
+        mat = mat + (lambda(1, j) + lambda(2, j))*tensor_product_3(n, n)
+        Rp = Rp + (lambda(1, j)*vn_l + lambda(2, j)*vn_r)*n
+      end if
+    end do
+    if (bc_style == 2) then
+      if (maxval(abs(Bp)) > 1e-8_DOUBLE) then
+        call pseudo_inverse_inplace_lapack(3, mat)
+        pb = dot_product(matmul(mat, Rp), Bp)/dot_product(matmul(mat, Bp), Bp)
+        u_bar = matmul(mat, Rp - pb*Bp)
+        u_bar = u_bar - dot_product(u_bar, Bp)/dot_product(Bp, Bp)*Bp
+      else
+        call lu_solve_inplace_lapack(3, mat, u_bar, Rp)
+      end if
+    else
+      call pseudo_inverse_inplace_lapack(3, mat)
+      u_bar = matmul(mat, Rp)
+    end if
+  end subroutine nodal_velocity_part_iso
 
   subroutine multi_point_pressure(sol_w_l, sol_w_r, n, lr_flux, p_nodal, &
       lambda_l, lambda_r, sl, sr)
