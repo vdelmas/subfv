@@ -1513,8 +1513,11 @@ contains
             call multi_point(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
               mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), 0.0_DOUBLE, &
               lambda(1, j), lambda(2, j), sl, sr)
+            ! wall: star pressure shifted by -(1 - theta) lambda_l vn_l (wall velocity 0 as reference)
+            dpl_dell = -(1.0_DOUBLE - theta_dell)*lambda(1, j)*dot_product(sol_w_lr(2:4, 1, j), mesh%sub_face(id_sub_face)%norm)
+            lr_flux(2:4, 1, j) = lr_flux(2:4, 1, j) + dpl_dell*mesh%sub_face(id_sub_face)%norm
           else if (re <= 0) then
-            ! theta = 1 on boundary faces (default): no shift of the star pressures
+            ! theta = 1 on the other boundary faces: no shift of the star pressures
             call multi_point(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
               mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), &
               dot_product(v_vert, mesh%sub_face(id_sub_face)%norm), &
@@ -1537,7 +1540,7 @@ contains
             lr_flux(5, 2, j) = lr_flux(5, 2, j) - dpr_dell*vbn_dell
           end if
         end if
-        if (re <= 0) then
+        if (re <= 0 .and. .not. is_wall(re)) then
           call three_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
             mesh%sub_face(id_sub_face)%norm, lr_flux_3w(:, :, j), sl, sr)
         else
@@ -1550,8 +1553,8 @@ contains
         call three_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
           mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), sl, sr)
       case (SCHEME_THREE_WAVE_DELLACHERIE)
-        ! theta = 1 on boundary faces (default): the correction there makes the boundary reflective
-        if (re <= 0) then
+        ! correction on interior and wall faces (mirror state); theta = 1 on the other boundary faces (reflective otherwise)
+        if (re <= 0 .and. .not. is_wall(re)) then
           call three_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
             mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), sl, sr)
         else
@@ -1559,7 +1562,7 @@ contains
             mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), sl, sr)
         end if
       case (SCHEME_THREE_WAVE_DELL_B)
-        ! diagnostic: no low Mach correction on boundary faces (full acoustic damping at the boundary)
+        ! three_wave_dellacherie before 31/12/2026: theta = 1 on every boundary face, wall included
         if (re <= 0) then
           call three_wave(sol_w_lr(:, 1, j), sol_w_lr(:, 2, j), &
             mesh%sub_face(id_sub_face)%norm, lr_flux(:, :, j), sl, sr)

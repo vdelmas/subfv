@@ -81,7 +81,7 @@ module ns_global_data_module
   integer, parameter :: SCHEME_MULTI_POINT_SPLIT_ISO = 81 ! "multi_point_split_iso": ZB_AMISO_LVPPP in one pass
   integer, parameter :: SCHEME_THREE_WAVE_DELLACHERIE = 82 ! "three_wave_dellacherie": Dellacherie low Mach fix on p*
   integer, parameter :: SCHEME_MULTI_POINT_ISO_DELL = 83 ! "multi_point_iso_dellacherie": theta fix on the nodal velocity jump
-  integer, parameter :: SCHEME_THREE_WAVE_DELL_B = 84 ! "three_wave_dellacherie_b": same, theta = 1 on boundary faces
+  integer, parameter :: SCHEME_THREE_WAVE_DELL_B = 84 ! "three_wave_dellacherie_b": theta = 1 on all boundary faces, wall included
   integer, parameter :: SCHEME_THREE_WAVE           = 3  ! "three_wave"
   integer, parameter :: SCHEME_TWO_WAVE             = 4  ! "two_wave"
   integer, parameter :: SCHEME_MODIFIED_THREE_WAVE  = 5  ! "modified_three_wave"
