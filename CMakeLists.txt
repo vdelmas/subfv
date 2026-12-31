@@ -255,6 +255,17 @@ target_link_libraries(euler_ho PUBLIC shock_adapt_move)
 # so shock_adapt's independence from ns/lagrange/euler_ho is preserved).
 target_link_libraries(shock_adapt PUBLIC arbitrary_high_order)
 
+# ── Fast WENO (Euler, flux aux faces) : autonome, ne depend que de core ────────
+add_library(fastweno STATIC
+  src/fastweno/fastweno_data_module.F90
+  src/fastweno/fastweno_recon_module.F90
+  src/fastweno/fastweno_euler_module.F90
+)
+target_link_libraries(fastweno PUBLIC core)
+target_compile_options(fastweno PRIVATE $<$<CONFIG:Release>:-march=x86-64-v3>)
+set_target_properties(fastweno PROPERTIES Fortran_MODULE_DIRECTORY ${CMAKE_BINARY_DIR}/mod/fastweno)
+target_include_directories(fastweno PUBLIC ${CMAKE_BINARY_DIR}/mod/fastweno)
+
 # ── Exécutables ───────────────────────────────────────────────────────────────
 add_executable(subfvns           src/ns/ns_main.F90)
 add_executable(subfvshear        src/shear/shear_main.F90)
@@ -266,6 +277,7 @@ add_executable(subfveulerho      src/euler_ho/euler_ho_main.F90)
 add_executable(subfvahotest      src/arbitrary_high_order/arbitrary_high_order_main.F90)
 add_executable(subfvale          src/ale/ale_main.F90)
 add_executable(subfvshockadapt   src/shock_adapt/shock_adapt_main.F90)
+add_executable(subfvfastweno     src/fastweno/fastweno_main.F90)
 
 target_link_libraries(subfvns          ns)
 target_link_libraries(subfvshear       ns)
@@ -277,6 +289,13 @@ target_link_libraries(subfveulerho     euler_ho)
 target_link_libraries(subfvahotest     arbitrary_high_order)
 target_link_libraries(subfvale         ale)
 target_link_libraries(subfvshockadapt  shock_adapt)
+target_link_libraries(subfvfastweno    fastweno)
+foreach(t exactness smooth)   # local tests, not in the repository
+  if(EXISTS ${CMAKE_SOURCE_DIR}/test/fastweno/test_${t}.F90)
+    add_executable(fastweno_test_${t} EXCLUDE_FROM_ALL test/fastweno/test_${t}.F90)
+    target_link_libraries(fastweno_test_${t} fastweno)
+  endif()
+endforeach()
 
 # native 2D meshes (.cgns cell_dim = 2): read + partition + 2D geometry check
 if(SUBFV_ENABLE_CGNS)
