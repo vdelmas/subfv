@@ -55,6 +55,10 @@ program main
     call compute_geometry_mesh(mesh, .true., boundary_2d, me, num_procs, .false.)
 
     if (order >= 3) call compute_cell_moments(mesh)
+    aho_gg_boundary_ls = gg_boundary_ls
+    aho_eps_weight_h = aho_eps_h
+    aho_hess_oi_from_grad = hess_oi_grad
+    if (grad_2exact > 0 .and. order < 3) grad_2exact = 0
 
     allocate(sol(5,mesh%n_elems))
     allocate(grad(5,3,mesh%n_elems))

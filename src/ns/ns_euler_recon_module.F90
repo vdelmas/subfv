@@ -52,6 +52,12 @@ contains
         call physical_slope_limiter(mesh, sol, i, grad)
         call relaxed_maximum_principle(mesh, sol, i, grad)
       end do
+    else if( method >= 7 .and. method <= 9 ) then
+      do i=1, mesh%n_elems
+        call compute_cell_grad_normalized_oi(mesh, sol, all_nodal_grad, i, grad(:, :, i), method)
+        call physical_slope_limiter(mesh, sol, i, grad)
+        call relaxed_maximum_principle(mesh, sol, i, grad)
+      end do
     else
       print*, "Method for second order unknown !"
       error stop
@@ -308,16 +314,85 @@ contains
     end do
 
     central_grad = central_grad/central_weight_sum
-    grad(:, :) = grad(:, :) &
-      + central_weight_sum/(eps+OI(central_grad(:, :)))**2 &
-      * central_grad(:, :)
-    weight_sum(:) = weight_sum(:) &
-      + central_weight_sum/(eps+OI(central_grad(:, :)))**2
+    do var=1, 5
+      grad(:, var) = grad(:, var) &
+        + central_weight_sum/(eps+OI(central_grad(:, var)))**2 &
+        * central_grad(:, var)
+      weight_sum(var) = weight_sum(var) &
+        + central_weight_sum/(eps+OI(central_grad(:, var)))**2
+    end do
 
     do var=1, 5
       grad(:, var) = grad(:, var)/weight_sum(var)
     end do
   end subroutine compute_cell_grad_method_6
+
+  ! Methods 7, 8, 9 = 4, 5, 6 with a dimensionless OI: variation of the candidate across the cell
+  ! over the local scale of the variable (rho, sqrt(|u|^2 + c^2), p)
+  subroutine compute_cell_grad_normalized_oi(mesh, sol, all_nodal_grad, id_elem, grad, method)
+    use ns_global_data_module, only: gamma
+    implicit none
+
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: sol
+    real(kind=DOUBLE), dimension(3, 5, mesh%n_vert), intent(in) :: all_nodal_grad
+    integer(kind=ENTIER), intent(in) :: id_elem, method
+    real(kind=DOUBLE), dimension(3, 5), intent(inout) :: grad
+
+    real(kind=DOUBLE), parameter :: eps=1e-3_DOUBLE
+
+    integer(kind=ENTIER) :: j, id_vert, var, pw
+    real(kind=DOUBLE), dimension(5) :: weight_sum, w, scale
+    real(kind=DOUBLE), dimension(3, 5) :: central_grad
+    real(kind=DOUBLE) :: wt, vol_sum
+
+    pw = merge(1, 2, method == 7)
+    w = conserv_to_primit(sol(:, id_elem))
+    scale(1) = w(1)
+    scale(2:4) = sqrt(sum(w(2:4)**2) + gamma*w(5)/w(1))
+    scale(5) = w(5)
+
+    grad(:, :) = 0.0_DOUBLE
+    weight_sum(:) = 0.0_DOUBLE
+    central_grad(:, :) = 0.0_DOUBLE
+    vol_sum = 0.0_DOUBLE
+    do j=1, mesh%elem(id_elem)%n_vert
+      id_vert = mesh%elem(id_elem)%vert(j)
+      do var=1, 5
+        wt = mesh%vert(id_vert)%volume/(eps+cell_oi(all_nodal_grad(:, var, id_vert), scale(var)))**pw
+        grad(:, var) = grad(:, var) + wt*all_nodal_grad(:, var, id_vert)
+        weight_sum(var) = weight_sum(var) + wt
+      end do
+      central_grad(:, :) = central_grad(:, :) + mesh%vert(id_vert)%volume*all_nodal_grad(:, :, id_vert)
+      vol_sum = vol_sum + mesh%vert(id_vert)%volume
+    end do
+
+    if (method == 9) then
+      central_grad = central_grad/vol_sum
+      do var=1, 5
+        wt = vol_sum/(eps+cell_oi(central_grad(:, var), scale(var)))**pw
+        grad(:, var) = grad(:, var) + wt*central_grad(:, var)
+        weight_sum(var) = weight_sum(var) + wt
+      end do
+    end if
+
+    do var=1, 5
+      grad(:, var) = grad(:, var)/weight_sum(var)
+    end do
+  contains
+    pure function cell_oi(g, sc)
+      real(kind=DOUBLE), dimension(3), intent(in) :: g
+      real(kind=DOUBLE), intent(in) :: sc
+      real(kind=DOUBLE) :: cell_oi
+      integer(kind=ENTIER) :: k
+      cell_oi = 0.0_DOUBLE
+      do k=1, mesh%elem(id_elem)%n_vert
+        cell_oi = max(cell_oi, abs(dot_product(g, &
+          mesh%vert(mesh%elem(id_elem)%vert(k))%coord - mesh%elem(id_elem)%coord)))
+      end do
+      cell_oi = cell_oi/sc
+    end function cell_oi
+  end subroutine compute_cell_grad_normalized_oi
 
   pure function OI(grad)
     implicit none

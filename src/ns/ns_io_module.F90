@@ -1367,8 +1367,10 @@ contains
       write(fn_residual, *) iter + restart_iter, &
         restart_cpu_time + real(end_count-start_count, DOUBLE)/real(count_rate, DOUBLE), res, res_vect
     end if
-    if (n_iter_write_sol > 0 .and. mod(iter+1, n_iter_write_sol) == 0) &
-      call write_sol(mesh, sol, delta_sol, cell_grad, vp, h_p, mat_h_p, me, (iter+1)/n_iter_write_sol)
+    if (n_iter_write_sol > 0) then
+      if (mod(iter+1, n_iter_write_sol) == 0) &
+        call write_sol(mesh, sol, delta_sol, cell_grad, vp, h_p, mat_h_p, me, (iter+1)/n_iter_write_sol)
+    end if
   end subroutine write_iter_info
 
   subroutine restart_from_vtu_file(mesh, sol, restart_file, me, num_procs)

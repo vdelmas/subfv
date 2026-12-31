@@ -60,6 +60,19 @@ module arbitrary_high_order_module
   ! hess/third was tried and swept (1 to 1e4) with no measurable effect on the order-4 rate, so it
   ! was dropped rather than kept as an unused knob.
   real(kind=DOUBLE), public :: eps_weight_num = 1.0e-2_DOUBLE
+  ! GG: if > 0, eps = eps_weight_h * h_local(vertex) replaces eps_weight_num (smooth OI ~ h, shock OI ~ 1/h).
+  real(kind=DOUBLE), public :: eps_weight_h = 0.0_DOUBLE
+  ! GG: OI from the variation of phi between the neighbour cells, 4 <(grad.dx)^2>/h, instead of h |grad|^2.
+  ! Same value on isotropic cells ; a boundary layer resolved by thin cells is no longer seen as a shock.
+  logical, public :: oi_cell_variation = .false.
+  ! With oi_cell_variation, level 1: squared reference value of each variable in each cell, set by the caller.
+  ! OI = sum over the variables of their relative variations ; not allocated: one scale, the largest variable.
+  real(kind=DOUBLE), dimension(:, :), allocatable, public :: oi_ref2
+  ! .true.: derivative levels >= 2 reuse the level-1 OI (indicator of the original field), not their own
+  logical, public :: hess_oi_from_grad = .false.
+  public :: vertex_weno_weight
+  real(kind=DOUBLE), dimension(:), allocatable, save :: oi_level1_save
+  integer(kind=ENTIER), save :: cur_deriv_order = 1
   ! Exponent on the oscillation indicator: weight = omega_p/(eps+OI_v^weno_power).
   integer(kind=ENTIER), public :: weno_power = 1
   ! Calibration divisor on the gradient-norm term added to oi_v (LS) / oi_v's only term (GG).
@@ -71,6 +84,8 @@ module arbitrary_high_order_module
   logical, public :: use_weno_blend = .true.
   ! .false.=weighted least-squares nodal fit ("aho ls"); .true.=Green-Gauss divergence-theorem fit ("aho gg"); both produce the same (dphi_v,oi_v) shape.
   logical, public :: use_green_gauss = .false.
+  ! GG mode: boundary vertices get an LS fit of the cell values instead of the zero-gradient phantom.
+  logical, public :: gg_boundary_ls = .false.
   ! CWENO-style central candidate (Semplice & Visconti 2020): blends the plain linear average into the WENO sum, weight cweno_center_weight/(eps+OI_c** cweno_center_power); off by default, opt in via compute_next_order_derivative_cweno.
   logical, public :: use_cweno_center = .false.
   ! Debug-only: when > 0, compute_node_derivative_bias prints intermediate norms for this vertex.
@@ -282,6 +297,7 @@ contains
     nc_out = nc_in*d
     deriv_order_eff = 1
     if (present(deriv_order)) deriv_order_eff = deriv_order
+    cur_deriv_order = deriv_order_eff
 
     ! nc_out cycles through a few fixed values (15/45/135) per RK stage; buffer sized once to the
     ! largest ever needed and reused via ASSOCIATE (no pointer indirection, no per-call allocation).
@@ -304,6 +320,8 @@ contains
         oi_cache => oi_cache_buf)
     weno_num = 0.0_DOUBLE
     weno_den = 0.0_DOUBLE
+    ! h_local (gg_oi_hlocal_cache) must exist before any scatter that uses the mesh-scaled eps
+    if (use_green_gauss) call ensure_green_gauss_mat_cache(mesh, boundary_2d)
 
     ! Every boundary vertex contributes something: a wall-mirror vertex gets a tangent-plane fit,
     ! any other gets a phantom near-zero-gradient scatter at the SAME eps_weight_num as a real
@@ -312,6 +330,20 @@ contains
     ! not just cells entirely surrounded by them).
     do id_vert = 1, mesh%n_vert
       if (mesh%vert(id_vert)%is_bound) then
+        if (use_green_gauss .and. gg_boundary_ls) then
+          block
+            real(kind=DOUBLE), dimension(nc_out) :: dphi_v_ls
+            logical :: valid_ls
+            real(kind=DOUBLE) :: oi_ls
+            call compute_nodal_derivative_at_vertex(mesh, d, nc_in, boundary_2d, &
+              id_vert, phi, dphi_v_ls, valid_ls, oi_ls)
+            dphi_v_cache(:, id_vert) = dphi_v_ls
+            valid_cache(id_vert) = valid_ls
+            oi_cache(id_vert) = oi_ls
+            if (valid_ls) call scatter_weno_weighted(mesh, id_vert, dphi_v_ls, oi_ls, weno_num, weno_den)
+          end block
+          cycle
+        end if
         if (deriv_order_eff == 1 .and. is_wall_mirror_vertex(id_vert, mesh%n_vert)) then
           if (use_green_gauss) then
             call accumulate_weno_contribution(mesh, d, nc_in, boundary_2d, id_vert, &
@@ -367,6 +399,14 @@ contains
       allocate(oi_v_out(mesh%n_vert))
       oi_v_out = oi_cache
     end if
+    if (hess_oi_from_grad .and. deriv_order_eff == 1) then
+      if (allocated(oi_level1_save)) then
+        if (size(oi_level1_save) /= mesh%n_vert) deallocate(oi_level1_save)
+      end if
+      if (.not. allocated(oi_level1_save)) allocate(oi_level1_save(mesh%n_vert))
+      oi_level1_save = oi_cache
+    end if
+    cur_deriv_order = 1
     end associate
   end subroutine compute_next_order_derivative
 
@@ -978,6 +1018,24 @@ contains
   end subroutine accumulate_cached_weno_contribution
 
   ! Shared scatter: weight=omega_p/(eps_weight_num+OI^p), omega_p=sub_elem_volume, OI=oi_v (the vertex's own fit residual/gradient-norm indicator, see compute_nodal_derivative_at_vertex). eps_weight_num is the single WENO floor, used identically here for a real vertex and for the boundary phantom scatter (compute_next_order_derivative) -- no level- or algorithm-specific override.
+  ! WENO weight 1/(eps_v+OI^p) of a vertex, as used by scatter_weno_weighted (1 when use_weno_blend is off)
+  real(kind=DOUBLE) function vertex_weno_weight(id_vert, oi_v) result(w)
+    integer(kind=ENTIER), intent(in) :: id_vert
+    real(kind=DOUBLE), intent(in) :: oi_v
+    real(kind=DOUBLE) :: eps_v
+    w = 1.0_DOUBLE
+    if (.not. use_weno_blend) return
+    eps_v = eps_weight_num
+    if (use_green_gauss .and. eps_weight_h > 0.0_DOUBLE) eps_v = eps_weight_h * gg_oi_hlocal_cache(id_vert)
+    if (use_green_gauss .and. use_alt_gg_weight) then
+      w = 1.0_DOUBLE / (eps_v + (1.0_DOUBLE + oi_v)**weno_power)
+    else if (use_green_gauss .and. eps_weight_h > 0.0_DOUBLE) then
+      w = 1.0_DOUBLE / (eps_v + oi_v)**weno_power
+    else
+      w = 1.0_DOUBLE / (eps_v + oi_v**weno_power)
+    end if
+  end function vertex_weno_weight
+
   subroutine scatter_weno_weighted(mesh, id_vert, dphi_v, oi_v, weno_num, weno_den, skip_cell)
     implicit none
 
@@ -990,19 +1048,12 @@ contains
     logical, dimension(:), intent(in), optional :: skip_cell
 
     integer(kind=ENTIER) :: j, id_elem, id_sub_elem
-    real(kind=DOUBLE) :: sub_elem_volume, vertex_weno_weight
+    real(kind=DOUBLE) :: sub_elem_volume, w_v, oi_use
 
-    if (use_weno_blend) then
-      ! GG-only alternative bounds the smooth-data weight near 1/(eps+1) instead of blowing up to 1/eps as OI->0.
-      if (use_green_gauss .and. use_alt_gg_weight) then
-        vertex_weno_weight = 1.0_DOUBLE / (eps_weight_num + (1.0_DOUBLE + oi_v)**weno_power)
-      else
-        vertex_weno_weight = 1.0_DOUBLE / (eps_weight_num + oi_v**weno_power)
-      end if
-    else
-      ! weight=1 cancels out of num/den, leaving a plain sub_elem_volume-weighted average.
-      vertex_weno_weight = 1.0_DOUBLE
-    end if
+    oi_use = oi_v
+    if (hess_oi_from_grad .and. cur_deriv_order >= 2 .and. allocated(oi_level1_save)) &
+      oi_use = oi_level1_save(id_vert)
+    w_v = vertex_weno_weight(id_vert, oi_use)
 
     do j = 1, mesh%vert(id_vert)%n_sub_elems_neigh
       id_sub_elem = mesh%vert(id_vert)%sub_elem_neigh(j)
@@ -1013,8 +1064,8 @@ contains
       sub_elem_volume = mesh%sub_elem(id_sub_elem)%volume
 
       weno_num(:, id_elem) = weno_num(:, id_elem) &
-        + (sub_elem_volume * vertex_weno_weight) * dphi_v
-      weno_den(id_elem) = weno_den(id_elem) + sub_elem_volume * vertex_weno_weight
+        + (sub_elem_volume * w_v) * dphi_v
+      weno_den(id_elem) = weno_den(id_elem) + sub_elem_volume * w_v
     end do
   end subroutine scatter_weno_weighted
 
@@ -1246,7 +1297,18 @@ contains
       if (mesh%vert(v)%is_bound .and. .not. is_wm) then
         gg_mat_valid_cache(v) = .false.
         gg_mat_inv_cache(:, :, v) = 0.0_DOUBLE
-        gg_oi_hlocal_cache(v) = 0.0_DOUBLE
+        ! h_local still needed by the mesh-scaled eps (eps_weight_h) of a boundary vertex's scatter
+        dminn(1:n_cand) = huge(1.0_DOUBLE)
+        dmaxn(1:n_cand) = -huge(1.0_DOUBLE)
+        do i = 1, size(mesh%vert(v)%elem_neigh)
+          dx = mesh%elem(mesh%vert(v)%elem_neigh(i))%coord - mesh%vert(v)%coord
+          do a = 1, n_cand
+            dminn(a) = min(dminn(a), dx(a))
+            dmaxn(a) = max(dmaxn(a), dx(a))
+          end do
+        end do
+        ! one-sided stencil: twice the largest offset (the extent is 0 at a corner vertex with a single cell)
+        gg_oi_hlocal_cache(v) = 2.0_DOUBLE*max(maxval(dmaxn(1:n_cand)), -minval(dminn(1:n_cand)))
         cycle
       end if
       gg_mat_valid_cache(v) = .true.
@@ -1702,6 +1764,30 @@ contains
     phi_scale2 = maxval(phi_sq_sum) / max(weight_sum, 1.0e-300_DOUBLE)
     oi_v = (gg_oi_hlocal_cache(id_vert) * sum(grad_true(1:n_cand, :)**2) &
       / max(phi_scale2, 1.0e-300_DOUBLE)) / grad_norm_derate_gg
+    if (oi_cell_variation) then
+      block
+        real(kind=DOUBLE) :: var2, dx(3), rel(nc_in), ref(nc_in)
+        logical :: per_var
+        per_var = allocated(oi_ref2) .and. cur_deriv_order == 1
+        if (per_var) per_var = size(oi_ref2, 1) == nc_in
+        rel = 0.0_DOUBLE; ref = 0.0_DOUBLE
+        var2 = 0.0_DOUBLE
+        do i1 = 1, size(mesh%vert(id_vert)%elem_neigh)
+          dx = mesh%elem(mesh%vert(id_vert)%elem_neigh(i1))%coord - mesh%vert(id_vert)%coord
+          var2 = var2 + sum(matmul(dx(1:n_cand), grad_true(1:n_cand, :))**2)
+          if (per_var) then
+            rel = rel + matmul(dx(1:n_cand), grad_true(1:n_cand, :))**2
+            ref = ref + oi_ref2(:, mesh%vert(id_vert)%elem_neigh(i1))
+          end if
+        end do
+        if (per_var) then
+          oi_v = 4.0_DOUBLE*sum(rel/max(ref, 1.0e-300_DOUBLE))/gg_oi_hlocal_cache(id_vert)/grad_norm_derate_gg
+        else
+        oi_v = 4.0_DOUBLE*var2/weight_sum/gg_oi_hlocal_cache(id_vert) &
+          / max(phi_scale2, 1.0e-300_DOUBLE) / grad_norm_derate_gg
+        end if
+      end block
+    end if
 
     ! Same direction-slow/component-fast flat layout as compute_nodal_derivative_at_vertex's dphi_v.
     do a = 1, d

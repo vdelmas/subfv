@@ -4,7 +4,10 @@ module silvia_base_module
   use quadrature_module
   use mpi_module
   use arbitrary_high_order_module, only: compute_next_order_derivative, &
-    aho_use_green_gauss => use_green_gauss
+    aho_use_green_gauss => use_green_gauss, aho_gg_boundary_ls => gg_boundary_ls, &
+    aho_eps_weight_h => eps_weight_h, aho_hess_oi_from_grad => hess_oi_from_grad, vertex_weno_weight, oi_ref2, weno_power
+  use silvia_derivatives_module, only: setup_derivatives, compute_derivatives
+  use silvia_cweno_module, only: setup_cweno, cweno_derivatives, cell_polys_at_vertices
   implicit none
   
   integer, parameter :: mnbc = 10 !Maximum number of boundaries
@@ -141,6 +144,65 @@ module silvia_base_module
   logical :: init_1drp
   real(kind=DOUBLE) :: x1drp
   real(kind=DOUBLE), dimension(5) :: sol_w_1drp_l, sol_w_1drp_r
+  ! Cylindrical Riemann problem, interface r = rd (1 + a cos(k theta)) (as subfvns)
+  logical :: init_sod_cyl = .false.
+  ! aho: LS gradient fit at boundary vertices (default: zero-gradient phantom)
+  logical :: gg_boundary_ls = .false.
+  ! multi_point: wall faces of a vertex use the vertex wall normal in the nodal velocity solve
+  logical :: mp_wall_vertex_normal = .false.
+  ! aho WENO floor eps = aho_eps_h * h_local (0: constant eps_weight_num = 1e-2)
+  real(kind=DOUBLE) :: aho_eps_h = 0.0_DOUBLE
+  ! .true.: Hessian WENO weights use the gradient level's OI (indicator of the conservative field)
+  logical :: hess_oi_grad = .false.
+  ! >0: quadratic-exact cell gradient at order 3 (n passes: correct, rebuild Hessian, correct again)
+  integer(kind=ENTIER) :: grad_2exact = 0
+  ! o3 multi_point: quadratic-exact nodal gradient + point-value node state for the nodal velocity polynomial
+  logical :: mp_node_2exact = .false.
+  logical :: mp_e_face = .false., mp_v_face = .false.  ! DIAG temporaire
+  ! .true.: continuous scaling of slope and curvature keeping rho, p > theta_floor * cell average at the
+  ! Gauss points and vertices (Zhang-Shu), instead of zeroing them when one point is not admissible
+  logical :: smooth_positivity = .false.
+  ! .true.: WENO indicator = sum of the relative variations of each variable (needs oi_cell_variation)
+  logical :: oi_per_variable = .false.
+  real(kind=DOUBLE) :: theta_floor = 1.0e-2_DOUBLE
+  ! cell derivatives: 'aho' (compute_next_order_derivative) or 'gg2' (silvia_derivatives_module)
+  character(len=8) :: deriv_method = 'aho'
+  logical :: cw_ready = .false.
+  ! >= 0: rho, p at the check points kept in [m - r (M - m), M + r (M - m)], m, M over the vertex neighbours
+  real(kind=DOUBLE) :: bound_relax = -1.0_DOUBLE
+  ! smooth bound, excesses summed over the points: 1 no scaling in [m, M], tanh saturation to M + r (M - m) ;
+  ! 2 no scaling up to M + r (M - m), saturation at M + 2 r (M - m) (smooth extrema untouched), no hard bound
+  integer(kind=ENTIER) :: bound_smooth = 0
+  ! subfvns limiter: rho, p within 1 % of the vertex-neighbour extrema (order 2 at the vertices, order 3 at the check points)
+  logical :: deriv_ready = .false.
+  ! gg2: boundary sub-faces closing the vertex contours and their states (set by the caller, variables of prim)
+  logical, allocatable :: deriv_bclose(:)
+  ! cells with a wall face (set by the caller): no relaxed bound, the extremum of an isothermal wall lies on it
+  logical, allocatable :: bound_exempt(:)
+  ! gg2 diagnostic: cells with a wall vertex kept at order 1 (as the aho chain does)
+  logical :: wall_cells_o1 = .false.
+  ! order 3 diagnostic: Hessians set to zero, 1 in the cells touching a wall, 2 everywhere (linear-exact gradients),
+  ! 3 everywhere (corrected gradients), 4 uncorrected gradients, 5 if aspect > 5, 6 if aspect <= 5
+  integer(kind=ENTIER) :: hess_cut = 0
+  ! order 3: multi-resolution WENO blend of the quadratic (g3, H) and linear (g2) gg2 polynomials
+  logical :: mr_weno = .false.
+  real(kind=DOUBLE) :: mr_gamma = 10.0_DOUBLE/11.0_DOUBLE, mr_eps = 1.0e-10_DOUBLE
+  real(kind=DOUBLE), allocatable :: mr_sig(:)
+  ! pseudo-time relaxation of the cell derivatives: d^n = (1 - der_relax) d_weno^n + der_relax d^(n-1),
+  ! one memory per stage (relax_slot set by the caller, 0: no relaxation, memory untouched)
+  real(kind=DOUBLE) :: der_relax = 0.0_DOUBLE
+  integer(kind=ENTIER) :: relax_slot = 1
+  real(kind=DOUBLE), allocatable :: rel_g(:, :, :, :), rel_h(:, :, :, :, :)
+  logical :: rel_set(2) = .false.
+  real(kind=DOUBLE), allocatable :: deriv_ub(:, :)
+  integer(kind=ENTIER) :: n_theta = 0       ! owned cells limited at the last call (this rank)
+  real(kind=DOUBLE) :: theta_min = 1.0_DOUBLE
+  ! diagnostic: theta of each cell at the last order-3 limiting
+  real(kind=DOUBLE), allocatable :: diag_theta(:)
+  ! Nodal-gradient error of the 6 quadratic monomials, per vertex (geometry only)
+  real(kind=DOUBLE), dimension(:, :, :), allocatable :: q2_err
+  logical, dimension(:), allocatable :: q2_ok
+  real(kind=DOUBLE) :: sod_cyl_rd = 0.4_DOUBLE, sod_cyl_a = 0.0_DOUBLE, sod_cyl_k = 0.0_DOUBLE
 
   !Restart
   logical :: init_restart = .FALSE.
@@ -195,7 +257,7 @@ module silvia_base_module
   public :: conserv_to_primit
   public :: print_bcs
   public :: count_elems
-  public :: reconstruct, aho_reconstruction
+  public :: reconstruct, reconstruction
 
   ! Cache of each cell's own second geometric moment about its centroid,
   ! M_jk(i) = (1/V_i) * int_cell (x_j - xc_j)(x_k - xc_k) dV -- a pure
@@ -222,7 +284,7 @@ contains
       n_bc, bc_name, bc_type, bc_val, &
       bc_type_V, bc_val_V, bc_type_T, bc_val_T, &
       n_iter_print, n_iter_write_sol, &
-      order, use_aho_reconstruction, &
+      order, use_aho_reconstruction, deriv_method, smooth_positivity, theta_floor, bound_relax, bound_smooth, &
       second_order, method, &
       scheme, subface_quadrature, exclude_bound_vert, &
       subface_quad, &
@@ -241,6 +303,7 @@ contains
       init_double_mach, &
       init_triple_point, &
       init_1drp, sol_w_1drp_l, sol_w_1drp_r, x1drp, &
+      init_sod_cyl, sod_cyl_rd, sod_cyl_a, sod_cyl_k, gg_boundary_ls, mp_wall_vertex_normal, aho_eps_h, hess_oi_grad, grad_2exact, mp_node_2exact, mp_e_face, mp_v_face, &
       compute_error, error_2d, error_2d_h, &
       n_iter_write_sol, &
       init_restart, restart_file, id_vtk_restart, &
@@ -259,6 +322,8 @@ contains
     open (newunit=funit, file=trim(adjustl(filename)))
     read (nml=INPUT_PARAM, unit=funit)
     close (unit=funit)
+    if (deriv_method /= 'aho' .and. deriv_method /= 'cweno') error stop "INPUT_PARAM: deriv_method must be 'aho' or 'cweno'"
+    if (deriv_method == 'cweno' .and. order /= 3) error stop "INPUT_PARAM: deriv_method='cweno' needs order=3"
   end subroutine read_input_parameters
 
   subroutine init_flags()
@@ -496,6 +561,15 @@ contains
       do i = 1, mesh%n_elems
         sol(:, i) = primit_to_conserv(sol_uniform)
       end do
+    else if (init_sod_cyl) then
+      do i = 1, mesh%n_elems
+        radius = sod_cyl_rd*(1.0_DOUBLE + sod_cyl_a*cos(sod_cyl_k*atan2(mesh%elem(i)%coord(2), mesh%elem(i)%coord(1))))
+        if (norm2(mesh%elem(i)%coord(1:2)) < radius) then
+          sol(:, i) = primit_to_conserv(sol_w_1drp_l)
+        else
+          sol(:, i) = primit_to_conserv(sol_w_1drp_r)
+        end if
+      end do
     else if (init_1drp) then
       do i = 1, mesh%n_elems
         if( mesh%elem(i)%coord(1) < x1drp ) then
@@ -612,7 +686,7 @@ contains
     if (allocated(hess_p)) hess_p = 0.0_DOUBLE
     reconstruction_data = prim
     if (order >= 3) reconstruction_data = sol
-    if (order >= 2) call aho_reconstruction(mesh, qpw, reconstruction_data, grad, hess, grad_p, hess_p, &
+    if (order >= 2) call reconstruction(mesh, qpw, reconstruction_data, grad, hess, grad_p, hess_p, &
       num_procs, mpi_send_recv)
 
     rhs        = 0.0_DOUBLE
@@ -631,8 +705,7 @@ contains
   end subroutine compute_rhs
 
   subroutine subface_flux_loop(mesh, qpw, sol, prim, grad, hess, grad_p, hess_p, rhs, sum_lambda, t)
-    use ns_euler_rs_module, only: compute_lambdas_and_solve_nodal_velocity_xq, &
-      compute_lambdas_and_solve_nodal_ener_xq, multi_point_ener
+    use ns_euler_rs_module, only: compute_lambdas_and_solve_nodal_ener_xq, multi_point_ener
 
     implicit none
 
@@ -766,7 +839,7 @@ contains
       end if
 
       ! Solve for nodal velocity using states at the quadrature locations.
-      call compute_lambdas_and_solve_nodal_velocity_xq(ng, weight,&
+      call silvia_solve_nodal_velocity_xq(ng, weight,&
         norm_list, lambda_l, lambda_r, sol_w_l, sol_w_r, v_node, gradv_node, hessv_node, &
          xq_list, mesh%vert(i)%coord)
       ! Wall sub-faces (v* = 0): the mirror ghost doubles the impedance
@@ -989,8 +1062,7 @@ contains
   end subroutine compute_right_state
 
   subroutine face_flux_loop(mesh, qpw, sol, prim, grad, hess, grad_p, hess_p, rhs, sum_lambda, t)
-    use ns_euler_rs_module, only: compute_lambdas_and_solve_nodal_velocity_xq, &
-      compute_lambdas_and_solve_nodal_ener_xq, multi_point_ener
+    use ns_euler_rs_module, only: compute_lambdas_and_solve_nodal_ener_xq, multi_point_ener
     type(mesh_type), intent(in) :: mesh
     real(kind=DOUBLE), dimension(:, :, :), intent(in) :: qpw
     real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in)  :: sol, prim
@@ -1014,7 +1086,12 @@ contains
     real(kind=DOUBLE) :: vnode(3), enode, grade(3), hesse(3,3), gv(3,3), hv(3,3,3), vn
     real(kind=DOUBLE) :: dx(3), face_weight
     real(kind=DOUBLE) :: uavg(5), vavg(3), rhoavg, volsum, el, er
+    ! States reconstructed in the nodal loop, reused by the face loop (same points)
+    real(kind=DOUBLE), allocatable :: wl_cache(:,:,:), wr_cache(:,:,:)
+    logical, allocatable :: have_cache(:,:)
 
+    allocate(wl_cache(5,4,mesh%n_faces), wr_cache(5,4,mesh%n_faces), have_cache(4,mesh%n_faces))
+    have_cache = .false.
     allocate(nodal_lam_l(4,mesh%n_faces), nodal_lam_r(4,mesh%n_faces))
     allocate(nodal_vn(4,mesh%n_faces), nodal_e(4,mesh%n_faces))
     nodal_lam_l = 0.0_DOUBLE; nodal_lam_r = 0.0_DOUBLE
@@ -1025,7 +1102,7 @@ contains
         ng = 0
         do j = 1, mesh%vert(iv)%n_faces_neigh
           iface = mesh%vert(iv)%face_neigh(j)
-          if (mesh%face(iface)%n_vert /= 4) cycle
+          if (mesh%face(iface)%n_vert /= 4 .and. mesh%face(iface)%n_vert /= 3) cycle
           norm = mesh%face(iface)%norm
           if (boundary_2d .and. abs(norm(3)) > 1.0e-6_DOUBLE) cycle
           ng = ng + 1
@@ -1035,7 +1112,7 @@ contains
         k = 0
         do j = 1, mesh%vert(iv)%n_faces_neigh
           iface = mesh%vert(iv)%face_neigh(j)
-          if (mesh%face(iface)%n_vert /= 4) cycle
+          if (mesh%face(iface)%n_vert /= 4 .and. mesh%face(iface)%n_vert /= 3) cycle
           norm = mesh%face(iface)%norm
           if (boundary_2d .and. abs(norm(3)) > 1.0e-6_DOUBLE) cycle
           k = k + 1
@@ -1050,7 +1127,7 @@ contains
           end do
           if (order == 1) then
             iq = 1
-          else if (subface_quadrature_id == SUBFACE_QUAD_SIMPSON) then
+          else if (subface_quadrature_id == SUBFACE_QUAD_SIMPSON .or. mesh%face(iface)%n_vert == 3) then
             iq = k
           else
             select case (k)
@@ -1072,7 +1149,7 @@ contains
             end do
             if (id_sub_face == 0) error stop "face has no subface for one of its vertices"
             xqs(:,j) = mesh%vert(iv)%coord
-            wt(j) = mesh%face(iface)%area / 4.0_DOUBLE
+            wt(j) = mesh%face(iface)%area / real(mesh%face(iface)%n_vert, DOUBLE)
           else
             xqs(:,j) = qpw(1:3,iq,iface)
             wt(j) = qpw(4,iq,iface)
@@ -1087,6 +1164,9 @@ contains
             call compute_right_state(mesh,id_sub_face,ir,sol_l,sol_r)
             wr_node(:,j) = conserv_to_primit(sol_r)
           end if
+          isf = merge(k, iq, order == 1)
+          wl_cache(:,isf,iface) = wl_node(:,j); wr_cache(:,isf,iface) = wr_node(:,j)
+          have_cache(isf,iface) = .true.
           lam_l(j) = 0.0_DOUBLE; lam_r(j) = 0.0_DOUBLE
         end do
         gv = 0.0_DOUBLE; hv = 0.0_DOUBLE; grade = 0.0_DOUBLE; hesse = 0.0_DOUBLE
@@ -1096,7 +1176,18 @@ contains
           uavg = 0.0_DOUBLE; volsum = 0.0_DOUBLE
           do j = 1, mesh%vert(iv)%n_elems_neigh
             il = mesh%vert(iv)%elem_neigh(j)
-            uavg = uavg + mesh%elem(il)%volume * sol(:,il)
+            if (mp_node_2exact .and. allocated(hess)) then
+              dx = mesh%vert(iv)%coord - mesh%elem(il)%coord
+              sol_l = prim(:,il) + matmul(grad(:,:,il), dx)
+              do k = 1, 3
+                do m = 1, 3
+                  sol_l = sol_l + 0.5_DOUBLE*hess(:,k,m,il)*(dx(k)*dx(m) - cell_moment(k,m,il))
+                end do
+              end do
+              uavg = uavg + mesh%elem(il)%volume * sol_l
+            else
+              uavg = uavg + mesh%elem(il)%volume * sol(:,il)
+            end if
             volsum = volsum + mesh%elem(il)%volume
           end do
           if (volsum > 0.0_DOUBLE) then
@@ -1136,8 +1227,33 @@ contains
           end do
           if (mesh%vert(iv)%volume > 0.0_DOUBLE) grade = grade / mesh%vert(iv)%volume
         end if
-        call compute_lambdas_and_solve_nodal_velocity_xq(ng,wt,norms,lam_l,lam_r,wl_node,wr_node, &
-          vnode,gv,hv,xqs,mesh%vert(iv)%coord)
+        if (mp_wall_vertex_normal) then
+          ! Wall faces of this vertex constrain only the vertex wall normal (circle normal on a
+          ! curved wall), not each chord normal: no spurious tangential penalty.
+          block
+            logical :: isw(ng)
+            real(kind=DOUBLE) :: nv(3), normv(3,ng)
+            nv = 0.0_DOUBLE
+            do j = 1, ng
+              ir = mesh%face(face_ids(j))%right_neigh
+              isw(j) = ir == 0
+              if (ir < 0) isw(j) = bc_euler_id(-ir) == BC_EULER_WALL
+              if (isw(j)) nv = nv + wt(j)*norms(:,j)
+            end do
+            normv = norms
+            if (any(isw) .and. norm2(nv) > 0.0_DOUBLE) then
+              nv = nv / norm2(nv)
+              do j = 1, ng
+                if (isw(j)) normv(:,j) = nv
+              end do
+            end if
+            call silvia_solve_nodal_velocity_xq(ng,wt,normv,lam_l,lam_r,wl_node,wr_node, &
+              vnode,gv,hv,xqs,mesh%vert(iv)%coord,isw)
+          end block
+        else
+          call silvia_solve_nodal_velocity_xq(ng,wt,norms,lam_l,lam_r,wl_node,wr_node, &
+            vnode,gv,hv,xqs,mesh%vert(iv)%coord)
+        end if
         do j = 1, ng
           iface = face_ids(j)
           do k = 1, mesh%face(iface)%n_vert
@@ -1145,7 +1261,7 @@ contains
           end do
           if (order == 1) then
             iq = k
-          else if (subface_quadrature_id == SUBFACE_QUAD_SIMPSON) then
+          else if (subface_quadrature_id == SUBFACE_QUAD_SIMPSON .or. mesh%face(iface)%n_vert == 3) then
             iq = k
           else
             select case (k)
@@ -1168,6 +1284,13 @@ contains
             end do
             nodal_vn(iq,iface) = dot_product(vq,mesh%face(iface)%norm)
           end block
+          if (mp_v_face) then  ! DIAG temporaire : vitesse etoile locale a la face
+            block
+              real(kind=DOUBLE) :: vl, vr
+              vl = dot_product(wl_node(2:4,j), mesh%face(iface)%norm); vr = dot_product(wr_node(2:4,j), mesh%face(iface)%norm)
+              nodal_vn(iq,iface) = (lam_l(j)*vl + lam_r(j)*vr - (wr_node(5,j) - wl_node(5,j))) / (lam_l(j) + lam_r(j))
+            end block
+          end if
           nodal_e(iq,iface) = 0.0_DOUBLE
         end do
         do j = 1, ng
@@ -1188,7 +1311,7 @@ contains
           end do
           if (order == 1) then
             iq = k
-          else if (subface_quadrature_id == SUBFACE_QUAD_SIMPSON) then
+          else if (subface_quadrature_id == SUBFACE_QUAD_SIMPSON .or. mesh%face(iface)%n_vert == 3) then
             iq = k
           else
             select case (k)
@@ -1206,6 +1329,15 @@ contains
                 + 0.5_DOUBLE*hesse(k,m)*dx(k)*dx(m)
             end do
           end do
+          if (mp_e_face) then  ! DIAG temporaire : energie etoile locale a la face
+            block
+              real(kind=DOUBLE) :: sl5(5), sr5(5), vl, vr
+              sl5 = primit_to_conserv(wl_node(:,j)); sr5 = primit_to_conserv(wr_node(:,j))
+              vl = dot_product(wl_node(2:4,j), mesh%face(iface)%norm); vr = dot_product(wr_node(2:4,j), mesh%face(iface)%norm)
+              nodal_e(iq,iface) = (lam_l(j)*sl5(5)/sl5(1) + lam_r(j)*sr5(5)/sr5(1) &
+                - (wr_node(5,j)*vr - wl_node(5,j)*vl)) / (lam_l(j) + lam_r(j))
+            end block
+          end if
         end do
         deallocate(wl_node,wr_node,lam_l,lam_r,wt,norms,xqs,face_ids)
       end do
@@ -1219,14 +1351,15 @@ contains
       ! Skip ghost-owned faces
       if (mesh%elem(il)%is_ghost) cycle
 
-      ! In an extruded 2D mesh, only the lateral quadrilateral faces carry
-      ! the in-plane flux. Triangular caps are normal to z and are excluded.
-      if (mesh%face(iface)%n_vert /= 4) cycle
+      ! Quadrilateral and triangular faces; z caps of an extruded 2D mesh are skipped below.
+      if (mesh%face(iface)%n_vert /= 4 .and. mesh%face(iface)%n_vert /= 3) cycle
 
       ! For z-faces on 2D-extruded meshes the solution has no z-variation.
       is_zface = boundary_2d .and. abs(abs(norm(3)) - 1.0_DOUBLE) < 1.0e-6_DOUBLE
       if (order < 2) then
         n_qpts = 1
+      else if (mesh%face(iface)%n_vert == 3) then
+        n_qpts = 3
       else if (subface_quadrature_id == SUBFACE_QUAD_SIMPSON) then
         n_qpts = 9
       else
@@ -1252,16 +1385,20 @@ contains
             end if
           end do
           if (id_sub_face == 0) error stop "face has no subface for one of its vertices"
-          face_weight = mesh%face(iface)%area / 4.0_DOUBLE
+          face_weight = mesh%face(iface)%area / real(mesh%face(iface)%n_vert, DOUBLE)
 
           xface = mesh%vert(iv)%coord
-          wL = reconstruct(prim, grad, hess, il, xface, mesh%elem(il)%coord)
-          if (ir > 0) then
-            wR = reconstruct(prim, grad, hess, ir, xface, mesh%elem(ir)%coord)
+          if (have_cache(k,iface)) then
+            wL = wl_cache(:,k,iface); wR = wr_cache(:,k,iface)
           else
-            sol_l = primit_to_conserv(wL)
-            call compute_right_state(mesh, id_sub_face, ir, sol_l, sol_r)
-            wR = conserv_to_primit(sol_r)
+            wL = reconstruct(prim, grad, hess, il, xface, mesh%elem(il)%coord)
+            if (ir > 0) then
+              wR = reconstruct(prim, grad, hess, ir, xface, mesh%elem(ir)%coord)
+            else
+              sol_l = primit_to_conserv(wL)
+              call compute_right_state(mesh, id_sub_face, ir, sol_l, sol_r)
+              wR = conserv_to_primit(sol_r)
+            end if
           end if
 
           vn = nodal_vn(k,iface)
@@ -1285,15 +1422,23 @@ contains
       do q = 1, n_qpts
         xface = qpw(1:3, q, iface)
 
-        wL = reconstruct(prim, grad, hess, il, xface, mesh%elem(il)%coord)
-        if (ir > 0) then
-          wR = reconstruct(prim, grad, hess, ir, xface, mesh%elem(ir)%coord)
+        if (q <= 4 .and. scheme_id == SCHEME_MULTI_POINT) then
+          if (have_cache(q,iface)) then
+            wL = wl_cache(:,q,iface); wR = wr_cache(:,q,iface)
+          else
+            error stop "face_flux_loop: quadrature point missed by the nodal loop"
+          end if
         else
-          ! Boundary: reconstruct left then apply BC
-          id_sub_face = mesh%face(iface)%sub_face(1)
-          sol_l = primit_to_conserv(wL)
-          call compute_right_state(mesh, id_sub_face, ir, sol_l, sol_r)
-          wR = conserv_to_primit(sol_r)
+          wL = reconstruct(prim, grad, hess, il, xface, mesh%elem(il)%coord)
+          if (ir > 0) then
+            wR = reconstruct(prim, grad, hess, ir, xface, mesh%elem(ir)%coord)
+          else
+            ! Boundary: reconstruct left then apply BC
+            id_sub_face = mesh%face(iface)%sub_face(1)
+            sol_l = primit_to_conserv(wL)
+            call compute_right_state(mesh, id_sub_face, ir, sol_l, sol_r)
+            wR = conserv_to_primit(sol_r)
+          end if
         end if
         if (scheme_id == SCHEME_MULTI_POINT .and. order >= 2 .and. &
             (subface_quadrature_id == SUBFACE_QUAD_GAUSS2 .or. q <= 4)) then
@@ -1317,7 +1462,7 @@ contains
       end do
 
     end do
-    deallocate(nodal_lam_l,nodal_lam_r,nodal_vn,nodal_e)
+    deallocate(nodal_lam_l,nodal_lam_r,nodal_vn,nodal_e,wl_cache,wr_cache,have_cache)
   end subroutine face_flux_loop
 
   pure function euler_flux(w, n) result(F)
@@ -1461,6 +1606,174 @@ end subroutine three_wave
     real(kind=DOUBLE) :: c
     c = sqrt(max(gamma * w(5) / max(w(1), 1.0e-16_DOUBLE), 0.0_DOUBLE))
   end function cs
+
+  ! Copy of ns_euler_rs_module's solve, with sym3_pinv instead of a LAPACK SVD.
+  subroutine silvia_solve_nodal_velocity_xq(ng, weight, norm, &
+      lambda_l, lambda_r, sol_w_l, sol_w_r, v_node, gradv_node, hessv_node, xq, xp, wall_face)
+    use linear_solver_module, only: tensor_product_3
+    implicit none
+    ! wall faces: v_bar = 0 (normal velocity of the wall), whatever the normal used
+    logical, dimension(:), intent(in), optional :: wall_face
+
+    integer(kind=ENTIER), intent(in) :: ng
+    real(kind=DOUBLE), dimension(ng), intent(in) :: weight
+    real(kind=DOUBLE), dimension(ng), intent(inout) :: lambda_l, lambda_r
+    real(kind=DOUBLE), dimension(5, ng), intent(in) :: sol_w_l, sol_w_r
+    real(kind=DOUBLE), dimension(3, ng), intent(in) :: norm
+    real(kind=DOUBLE), dimension(3,3), intent(in) :: gradv_node
+    real(kind=DOUBLE), dimension(3,3,3), intent(in) :: hessv_node
+    real(kind=DOUBLE), dimension(3), intent(inout) :: v_node
+    real(kind=DOUBLE), dimension(3, ng), intent(in) :: xq
+    real(kind=DOUBLE), dimension(3), intent(in) :: xp
+
+    integer(kind=ENTIER) :: iter, j
+    real(kind=DOUBLE) :: rhol, vn_l, pl, al
+    real(kind=DOUBLE) :: rhor, vn_r, pr, ar
+    real(kind=DOUBLE) :: v_bar, vn_star
+    real(kind=DOUBLE), dimension(3) :: rhs, gradv_dx, dx
+    real(kind=DOUBLE) :: v_bar_xq
+    real(kind=DOUBLE), dimension(3, 3) :: mat
+
+    !Init lambdas with two-point positivity conditions 
+    !and Duckowitz correction
+    mat(:, :) = 0.0_DOUBLE
+    rhs(:) = 0.0_DOUBLE
+    do j=1, ng
+      rhol = sol_w_l(1, j)
+      vn_l = dot_product(sol_w_l(2:4, j), norm(:, j))
+      pl = sol_w_l(5, j)
+      al = sound_speed_w(sol_w_l(:, j))
+
+      rhor = sol_w_r(1, j)
+      vn_r = dot_product(sol_w_r(2:4, j), norm(:, j))
+      pr = sol_w_r(5, j)
+      ar = sound_speed_w(sol_w_r(:, j))
+
+      lambda_l(j) = max(al*rhol, &
+        sqrt(rhol*max(0.0_DOUBLE, pr - pl)), &
+        -rhol*(vn_r - vn_l))
+      lambda_r(j) = max(ar*rhor, &
+        sqrt(rhor*max(0.0_DOUBLE, pl - pr)), &
+        -rhor*(vn_r - vn_l))
+      v_bar = (lambda_l(j)*vn_l + lambda_r(j)*vn_r - (pr - pl))&
+        /(lambda_r(j) + lambda_l(j))
+
+      !Duckowitz correction
+      lambda_l(j) = max(lambda_l(j), al*rhol*(1.0_DOUBLE &
+        + 1.5_DOUBLE*max(0.0_DOUBLE, -(v_bar - vn_l)/al)))
+      lambda_r(j) = max(lambda_r(j), ar*rhor*(1.0_DOUBLE &
+        + 1.5_DOUBLE*max(0.0_DOUBLE, (v_bar - vn_r)/ar)))
+      v_bar = (lambda_l(j)*vn_l + lambda_r(j)*vn_r - (pr - pl))&
+        /(lambda_r(j) + lambda_l(j))
+      if (present(wall_face)) then
+        if (wall_face(j)) v_bar = 0.0_DOUBLE
+      end if
+
+      mat = mat + weight(j)*(lambda_r(j)+lambda_l(j))&
+        *tensor_product_3(norm(:, j), norm(:, j))
+      dx = xq(:, j) - xp
+      gradv_dx = matmul(gradv_node, dx)
+      block
+        integer(kind=ENTIER) :: k, m
+        do k = 1, 3
+          do m = 1, 3
+            gradv_dx = gradv_dx + 0.5_DOUBLE*hessv_node(:, k, m)*dx(k)*dx(m)
+          end do
+        end do
+      end block
+      v_bar_xq = v_bar - dot_product(norm(:, j), gradv_dx)
+      rhs = rhs + weight(j)*(lambda_r(j)+lambda_l(j))&
+        *v_bar_xq*norm(:, j)
+    end do
+    call sym3_pinv(mat)
+    v_node = matmul(mat, rhs)
+
+    iter = 0
+    do while (iter < 4)
+      iter = iter + 1
+
+      mat(:, :) = 0.0_DOUBLE
+      rhs(:) = 0.0_DOUBLE
+      do j = 1, ng
+        rhol = sol_w_l(1, j)
+        vn_l = dot_product(sol_w_l(2:4, j), norm(:, j))
+        pl = sol_w_l(5, j)
+        al = sound_speed_w(sol_w_l(:, j))
+
+        rhor = sol_w_r(1, j)
+        vn_r = dot_product(sol_w_r(2:4, j), norm(:, j))
+        pr = sol_w_r(5, j)
+        ar = sound_speed_w(sol_w_r(:, j))
+
+        dx = xq(:, j) - xp
+        gradv_dx = matmul(gradv_node, dx)
+        block
+          integer(kind=ENTIER) :: k, m
+          do k = 1, 3
+            do m = 1, 3
+              gradv_dx = gradv_dx + 0.5_DOUBLE*hessv_node(:, k, m)*dx(k)*dx(m)
+            end do
+          end do
+        end block
+        vn_star = dot_product(v_node + gradv_dx, norm(:, j))
+
+        lambda_l(j) = max(lambda_l(j), al*rhol*(1.0_DOUBLE &
+          + 1.5_DOUBLE*max(0.0_DOUBLE, -(vn_star - vn_l)/al)))
+        lambda_r(j) = max(lambda_r(j), ar*rhor*(1.0_DOUBLE &
+          + 1.5_DOUBLE*max(0.0_DOUBLE, (vn_star - vn_r)/ar)))
+        v_bar = (lambda_l(j)*vn_l + lambda_r(j)*vn_r - (pr - pl)) &
+          /(lambda_r(j) + lambda_l(j))
+        if (present(wall_face)) then
+          if (wall_face(j)) v_bar = 0.0_DOUBLE
+        end if
+
+        mat = mat + weight(j)*(lambda_r(j)+lambda_l(j))&
+          *tensor_product_3(norm(:, j), norm(:, j))
+        v_bar_xq = v_bar - dot_product(norm(:, j), gradv_dx)
+        rhs = rhs + weight(j)*(lambda_r(j)+lambda_l(j))&
+          *v_bar_xq*norm(:, j)
+      end do
+      call sym3_pinv(mat)
+      v_node = matmul(mat, rhs)
+
+    end do
+  end subroutine silvia_solve_nodal_velocity_xq
+
+  ! Pseudo-inverse of a symmetric PSD 3x3 (sum of lambda n n^T): cofactors, the xy block
+  ! when the z row vanishes (extruded 2D), LAPACK SVD otherwise.
+  subroutine sym3_pinv(a)
+    use linear_solver_module, only: pseudo_inverse_inplace_lapack
+    real(kind=DOUBLE), intent(inout) :: a(3,3)
+    real(kind=DOUBLE) :: c(3,3), det, tr
+    tr = a(1,1) + a(2,2) + a(3,3)
+    if (tr <= 0.0_DOUBLE) then
+      a = 0.0_DOUBLE; return
+    end if
+    if (maxval(abs(a(3,:))) <= 1.0e-12_DOUBLE*tr) then
+      det = a(1,1)*a(2,2) - a(1,2)*a(2,1)
+      if (det > 1.0e-10_DOUBLE*tr*tr) then
+        c = 0.0_DOUBLE
+        c(1,1) = a(2,2)/det; c(2,2) = a(1,1)/det
+        c(1,2) = -a(1,2)/det; c(2,1) = -a(2,1)/det
+        a = c; return
+      end if
+    else
+      c(1,1) = a(2,2)*a(3,3) - a(2,3)*a(3,2)
+      c(1,2) = a(1,3)*a(3,2) - a(1,2)*a(3,3)
+      c(1,3) = a(1,2)*a(2,3) - a(1,3)*a(2,2)
+      c(2,1) = a(2,3)*a(3,1) - a(2,1)*a(3,3)
+      c(2,2) = a(1,1)*a(3,3) - a(1,3)*a(3,1)
+      c(2,3) = a(1,3)*a(2,1) - a(1,1)*a(2,3)
+      c(3,1) = a(2,1)*a(3,2) - a(2,2)*a(3,1)
+      c(3,2) = a(1,2)*a(3,1) - a(1,1)*a(3,2)
+      c(3,3) = a(1,1)*a(2,2) - a(1,2)*a(2,1)
+      det = a(1,1)*c(1,1) + a(1,2)*c(2,1) + a(1,3)*c(3,1)
+      if (det > 1.0e-10_DOUBLE*tr**3) then
+        a = c/det; return
+      end if
+    end if
+    call pseudo_inverse_inplace_lapack(3_ENTIER, a)
+  end subroutine sym3_pinv
 
   pure function sound_speed_w(w) result(a)
     implicit none
@@ -1629,13 +1942,9 @@ end subroutine three_wave
     end do
   end subroutine compute_cell_moments
 
-  ! Gradient (and Hessian at order >= 3) of the reconstructed variables from
-  ! arbitrary_high_order_module. At order 3 these are conservative variables;
-  ! at order 2 they are primitive variables.
-  ! aho_reconstruction: Green-Gauss nodal derivatives blended to the cells.
-  ! grad is exchanged across MPI ranks before being differentiated again,
-  ! since a ghost cell's vertex stencil can be incomplete.
-  subroutine aho_reconstruction(mesh, qpw, prim, grad, hess, grad_p, hess_p, num_procs, mpi_send_recv)
+  ! Cell gradients (and Hessians at order 3) of the reconstructed variables (conservative at order 3, primitive at
+  ! order 2) by deriv_method ('aho', 'gg2' or 'cweno'), then limited
+  subroutine reconstruction(mesh, qpw, prim, grad, hess, grad_p, hess_p, num_procs, mpi_send_recv)
     type(mesh_type), intent(in) :: mesh
     real(kind=DOUBLE), dimension(:, :, :), intent(in) :: qpw
     real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: prim
@@ -1650,24 +1959,48 @@ end subroutine three_wave
     real(kind=DOUBLE), dimension(:, :), allocatable :: grad_p_flat, hess_p_flat
     integer(kind=ENTIER) :: e, v, dir1, dir2, iface, iq, n_qp, id
     logical :: invalid_state
+    real(kind=DOUBLE), dimension(:), allocatable :: oi1
+    logical, dimension(:), allocatable :: ok1
+    real(kind=DOUBLE), dimension(:, :), allocatable :: grad0_flat
+    integer(kind=ENTIER) :: it
 
     aho_use_green_gauss = .true.
 
+    if (oi_per_variable) then
+      if (.not. allocated(oi_ref2)) allocate(oi_ref2(5, mesh%n_elems))
+      do e = 1, mesh%n_elems
+        block
+          real(kind=DOUBLE) :: wr(5), v2
+          wr = prim(:, e)
+          if (order >= 3) wr = conserv_to_primit(prim(:, e))
+          v2 = sum(wr(2:4)**2) + gamma*wr(5)/wr(1)   ! |u|^2 + c^2: no blow-up where u = 0
+          oi_ref2(1, e) = wr(1)**2
+          if (order >= 3) then
+            oi_ref2(2:4, e) = wr(1)**2*v2; oi_ref2(5, e) = prim(5, e)**2
+          else
+            oi_ref2(2:4, e) = v2; oi_ref2(5, e) = wr(5)**2
+          end if
+        end block
+      end do
+    end if
+
+    if (deriv_method == 'cweno') then
+      if (order < 3 .or. .not. allocated(hess)) error stop "deriv_method='cweno' is the order 3 reconstruction"
+      if (.not. cw_ready) call setup_cweno(mesh, boundary_2d, cell_moment, num_procs, mpi_send_recv)
+      cw_ready = .true.
+      call cweno_derivatives(mesh, prim, grad, hess, num_procs, mpi_send_recv)
+      if (allocated(hess_p)) call cell_polys_at_vertices(mesh, grad, hess, grad_p, hess_p)
+    else if (deriv_method == 'gg2') then
+      call gg2_derivatives()
+    else
     ! Flat layout of the aho module: component (dir-1)*nc_in + v
     allocate(grad_flat(15, mesh%n_elems))
     allocate(grad_p_flat(15, mesh%n_vert))
     call compute_next_order_derivative(mesh, 3_ENTIER, 5_ENTIER, boundary_2d, &
-      prim, grad_flat, deriv_order=1_ENTIER, dphi_v_out=grad_p_flat)
+      prim, grad_flat, deriv_order=1_ENTIER, dphi_v_out=grad_p_flat, oi_v_out=oi1, valid_v_out=ok1)
     if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 15_ENTIER, grad_flat)
     if (num_procs > 1) call mpi_memory_exchange_vert_data(mesh, mpi_send_recv, 15_ENTIER, grad_p_flat)
 
-    do e = 1, mesh%n_elems
-      do dir1 = 1, 3
-        do v = 1, 5
-          grad(v, dir1, e) = grad_flat((dir1-1)*5 + v, e)
-        end do
-      end do
-    end do
     do e = 1, mesh%n_vert
       do dir1 = 1, 3
         do v = 1, 5
@@ -1683,6 +2016,21 @@ end subroutine three_wave
         grad_flat, hess_flat, deriv_order=2_ENTIER, dphi_v_out=hess_p_flat)
       if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 45_ENTIER, hess_flat)
       if (num_procs > 1) call mpi_memory_exchange_vert_data(mesh, mpi_send_recv, 45_ENTIER, hess_p_flat)
+      if (grad_2exact > 0) then
+        if (.not. allocated(q2_err)) call setup_grad_2exact(mesh)
+        grad0_flat = grad_flat
+        do it = 1, grad_2exact
+          grad_flat = grad0_flat
+          call correct_grad_2exact(mesh, oi1, ok1, hess_flat, grad_flat)
+          if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 15_ENTIER, grad_flat)
+          if (it == grad_2exact) exit
+          deallocate(hess_p_flat)
+          call compute_next_order_derivative(mesh, 3_ENTIER, 15_ENTIER, boundary_2d, &
+            grad_flat, hess_flat, deriv_order=2_ENTIER, dphi_v_out=hess_p_flat)
+          if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 45_ENTIER, hess_flat)
+          if (num_procs > 1) call mpi_memory_exchange_vert_data(mesh, mpi_send_recv, 45_ENTIER, hess_p_flat)
+        end do
+      end if
 
       do e = 1, mesh%n_elems
         do dir2 = 1, 3
@@ -1703,7 +2051,29 @@ end subroutine three_wave
           end do
         end do
       end do
+      if (mp_node_2exact) then
+        if (.not. allocated(q2_err)) call setup_grad_2exact(mesh)
+        call correct_node_grad_2exact(mesh, hess_p, grad_p_flat)
+        if (num_procs > 1) call mpi_memory_exchange_vert_data(mesh, mpi_send_recv, 15_ENTIER, grad_p_flat)
+        do e = 1, mesh%n_vert
+          do dir1 = 1, 3
+            do v = 1, 5
+              grad_p(v, dir1, e) = grad_p_flat((dir1-1)*5 + v, e)
+            end do
+          end do
+        end do
+      end if
       deallocate(hess_p_flat)
+    end if
+
+    do e = 1, mesh%n_elems
+      do dir1 = 1, 3
+        do v = 1, 5
+          grad(v, dir1, e) = grad_flat((dir1-1)*5 + v, e)
+        end do
+      end do
+    end do
+    deallocate(grad_flat)
     end if
 
     if (subface_quadrature_id == SUBFACE_QUAD_SIMPSON) then
@@ -1711,6 +2081,11 @@ end subroutine three_wave
     else
       n_qp = 4
     end if
+    if (smooth_positivity) then
+      call scale_to_positive(mesh, qpw, prim, grad, hess, num_procs, mpi_send_recv)
+      return
+    end if
+    n_theta = 0; theta_min = 1.0_DOUBLE
     do e = 1, mesh%n_elems
       invalid_state = .false.
       if (subface_quad) then
@@ -1728,9 +2103,9 @@ end subroutine three_wave
       else
         do iface = 1, mesh%elem(e)%n_faces
           id = mesh%elem(e)%face(iface)
-          if (mesh%face(id)%n_vert /= 4) cycle
+          if (mesh%face(id)%n_vert /= 4 .and. mesh%face(id)%n_vert /= 3) cycle
           if (boundary_2d .and. abs(abs(mesh%face(id)%norm(3)) - 1.0_DOUBLE) < 1.0e-6_DOUBLE) cycle
-          do iq = 1, n_qp
+          do iq = 1, merge(3, n_qp, mesh%face(id)%n_vert == 3)
             if (.not. positive_reconstruction_at(prim, grad, hess, e, qpw(1:3, iq, id), &
                 mesh%elem(e)%coord)) then
               invalid_state = .true.
@@ -1741,13 +2116,406 @@ end subroutine three_wave
         end do
       end if
       if (invalid_state) then
+        if (.not. mesh%elem(e)%is_ghost) n_theta = n_theta + 1
         grad(:, :, e) = 0.0_DOUBLE
         if (allocated(hess)) hess(:, :, :, e) = 0.0_DOUBLE
       end if
     end do
 
-    deallocate(grad_flat)
-  end subroutine aho_reconstruction
+  contains
+    ! scale of each variable: rho^2, rho^2 (|u|^2 + c^2) or |u|^2 + c^2, (rho E)^2 or p^2
+    subroutine gg2_derivatives()
+      real(kind=DOUBLE), allocatable :: sc(:, :)
+      real(kind=DOUBLE) :: wr(5), v2
+      if (.not. deriv_ready) then
+        if (allocated(deriv_bclose)) then
+          call setup_derivatives(mesh, boundary_2d, num_procs, mpi_send_recv, deriv_bclose)
+        else
+          call setup_derivatives(mesh, boundary_2d, num_procs, mpi_send_recv)
+        end if
+      end if
+      deriv_ready = .true.
+      if (.not. allocated(deriv_ub)) then
+        allocate(deriv_ub(5, mesh%n_sub_faces)); deriv_ub = 0.0_DOUBLE
+      end if
+      allocate(sc(5, mesh%n_elems))
+      do e = 1, mesh%n_elems
+        wr = prim(:, e)
+        if (order >= 3) wr = conserv_to_primit(prim(:, e))
+        v2 = sum(wr(2:4)**2) + gamma*wr(5)/wr(1)
+        sc(1, e) = wr(1)**2
+        if (order >= 3) then
+          sc(2:4, e) = wr(1)**2*v2; sc(5, e) = prim(5, e)**2
+        else
+          sc(2:4, e) = v2; sc(5, e) = wr(5)**2
+        end if
+      end do
+      if (order >= 3 .and. allocated(hess) .and. allocated(hess_p) .and. hess_cut /= 2) then
+        call compute_derivatives(mesh, num_procs, mpi_send_recv, 5_ENTIER, prim, sc, deriv_ub, grad, grad_p, hess, hess_p)
+        if (hess_cut == 1) then
+          do e = 1, mesh%n_elems
+            if (touches_wall(e)) hess(:, :, :, e) = 0.0_DOUBLE
+          end do
+        end if
+        if (hess_cut == 3) hess = 0.0_DOUBLE
+        if (hess_cut == 4) call compute_derivatives(mesh, num_procs, mpi_send_recv, 5_ENTIER, prim, sc, deriv_ub, grad, grad_p)
+        if (hess_cut == 5) then
+          do e = 1, mesh%n_elems
+            if (aspect(e) > 5.0_DOUBLE) hess(:, :, :, e) = 0.0_DOUBLE
+          end do
+        end if
+        if (hess_cut == 6) then
+          do e = 1, mesh%n_elems
+            if (aspect(e) <= 5.0_DOUBLE) hess(:, :, :, e) = 0.0_DOUBLE
+          end do
+        end if
+        if (mr_weno) call mr_blend(sc)
+      else
+        if (allocated(hess)) hess = 0.0_DOUBLE
+        if (allocated(hess_p)) hess_p = 0.0_DOUBLE
+        call compute_derivatives(mesh, num_procs, mpi_send_recv, 5_ENTIER, prim, sc, deriv_ub, grad, grad_p)
+      end if
+      if (wall_cells_o1) then
+        do e = 1, mesh%n_elems
+          if (.not. touches_wall(e)) cycle
+          grad(:, :, e) = 0.0_DOUBLE
+          if (allocated(hess)) hess(:, :, :, e) = 0.0_DOUBLE
+        end do
+      end if
+      if (der_relax > 0.0_DOUBLE .and. relax_slot > 0) call relax()
+    end subroutine gg2_derivatives
+
+    subroutine relax()
+      logical :: h3
+      h3 = order >= 3 .and. allocated(hess)
+      if (.not. allocated(rel_g)) then
+        allocate(rel_g(5, 3, mesh%n_elems, 2))
+        if (h3) allocate(rel_h(5, 3, 3, mesh%n_elems, 2))
+      end if
+      if (rel_set(relax_slot)) then
+        grad = (1.0_DOUBLE - der_relax)*grad + der_relax*rel_g(:, :, :, relax_slot)
+        if (h3) hess = (1.0_DOUBLE - der_relax)*hess + der_relax*rel_h(:, :, :, :, relax_slot)
+      end if
+      rel_g(:, :, :, relax_slot) = grad
+      if (h3) rel_h(:, :, :, :, relax_slot) = hess
+      rel_set(relax_slot) = .true.
+    end subroutine relax
+
+    ! p = g2-linear + s (p3 - g2-linear), s = w_h/gamma_h ; beta = variance over the cell (cell_moment M)
+    subroutine mr_blend(sc)
+      real(kind=DOUBLE), intent(in) :: sc(:, :)
+      real(kind=DOUBLE), allocatable :: g2(:, :, :), g2v(:, :, :)
+      real(kind=DOUBLE) :: m(3, 3), hm(3, 3), b2, b3, tau, ah, al, s
+      integer(kind=ENTIER) :: n
+      allocate(g2(5, 3, mesh%n_elems), g2v(5, 3, mesh%n_vert))
+      call compute_derivatives(mesh, num_procs, mpi_send_recv, 5_ENTIER, prim, sc, deriv_ub, g2, g2v)
+      if (.not. allocated(mr_sig)) allocate(mr_sig(mesh%n_elems))
+      n = merge(2, 3, boundary_2d)
+      do e = 1, mesh%n_elems
+        m = 0.0_DOUBLE; m(1:n, 1:n) = cell_moment(1:n, 1:n, e)
+        mr_sig(e) = huge(1.0_DOUBLE)
+        do v = 1, 5
+          b2 = dot_product(g2(v, :, e), matmul(m, g2(v, :, e)))/sc(v, e)
+          hm = matmul(hess(v, :, :, e), m)
+          b3 = (dot_product(grad(v, :, e), matmul(m, grad(v, :, e))) + 0.5_DOUBLE*sum(hm*transpose(hm)))/sc(v, e)
+          tau = abs(b3 - b2)
+          ah = mr_gamma*(1.0_DOUBLE + tau/(b3 + mr_eps))**weno_power
+          al = (1.0_DOUBLE - mr_gamma)*(1.0_DOUBLE + tau/(b2 + mr_eps))**weno_power
+          s = ah/(ah + al)/mr_gamma
+          grad(v, :, e) = g2(v, :, e) + s*(grad(v, :, e) - g2(v, :, e))
+          hess(v, :, :, e) = s*hess(v, :, :, e)
+          mr_sig(e) = min(mr_sig(e), s)
+        end do
+      end do
+    end subroutine mr_blend
+
+    ! diagnostic: sqrt(max/min eigenvalue) of the cell second moments (in-plane block in 2d)
+    real(kind=DOUBLE) function aspect(c)
+      integer(kind=ENTIER), intent(in) :: c
+      real(kind=DOUBLE) :: m(3, 3), lam(3), wk(20)
+      integer :: n, info
+      n = merge(2, 3, boundary_2d)
+      m = cell_moment(:, :, c)
+      call dsyev('N', 'U', n, m, 3, lam, wk, 20, info)
+      aspect = sqrt(lam(n)/max(lam(1), tiny(1.0_DOUBLE)))
+    end function aspect
+
+    logical function touches_wall(c)
+      integer(kind=ENTIER), intent(in) :: c
+      integer(kind=ENTIER) :: k, j, sf
+      touches_wall = .false.
+      do k = 1, mesh%elem(c)%n_vert
+        do j = 1, mesh%vert(mesh%elem(c)%vert(k))%n_sub_faces_neigh
+          sf = mesh%vert(mesh%elem(c)%vert(k))%sub_face_neigh(j)
+          if (mesh%face(mesh%sub_face(sf)%mesh_face)%right_neigh > 0 .or. deriv_bclose(sf)) cycle
+          if (boundary_2d .and. abs(mesh%sub_face(sf)%norm(3)) > 0.5_DOUBLE) cycle
+          touches_wall = .true.
+          return
+        end do
+      end do
+    end function touches_wall
+  end subroutine reconstruction
+
+  ! theta in [0,1] per cell: u_c + theta (u(x) - u_c), rho first then p (concave: the chord bound suffices)
+  subroutine scale_to_positive(mesh, qpw, prim, grad, hess, num_procs, mpi_send_recv)
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(:, :, :), intent(in) :: qpw
+    real(kind=DOUBLE), dimension(5, mesh%n_elems), intent(in) :: prim
+    real(kind=DOUBLE), dimension(5, 3, mesh%n_elems), intent(inout) :: grad
+    real(kind=DOUBLE), dimension(:, :, :, :), allocatable, intent(inout) :: hess
+    integer, intent(in) :: num_procs
+    type(mpi_send_recv_type), intent(inout) :: mpi_send_recv
+    real(kind=DOUBLE), allocatable :: th(:, :), blo(:, :), bhi(:, :), rng(:, :)
+    real(kind=DOUBLE) :: wn(5), es
+    integer(kind=ENTIER) :: e, k, iq, id, n_qp, j, c
+    n_qp = merge(9, 4, subface_quadrature_id == SUBFACE_QUAD_SIMPSON)
+    allocate(th(1, mesh%n_elems)); th = 1.0_DOUBLE
+    if (bound_relax >= 0.0_DOUBLE) then
+      allocate(blo(2, mesh%n_elems), bhi(2, mesh%n_elems), rng(2, mesh%n_elems))
+      blo = huge(1.0_DOUBLE); bhi = -huge(1.0_DOUBLE)
+      do e = 1, mesh%n_elems
+        if (mesh%elem(e)%is_ghost) cycle
+        do k = 1, mesh%elem(e)%n_vert
+          do j = 1, mesh%vert(mesh%elem(e)%vert(k))%n_elems_neigh
+            c = mesh%vert(mesh%elem(e)%vert(k))%elem_neigh(j)
+            wn = prim(:, c)
+            if (order >= 3) wn = conserv_to_primit(prim(:, c))
+            blo(:, e) = min(blo(:, e), wn((/1, 5/))); bhi(:, e) = max(bhi(:, e), wn((/1, 5/)))
+          end do
+        end do
+        wn = bhi(:, e) - blo(:, e); rng(:, e) = wn(1:2)
+        blo(:, e) = blo(:, e) - bound_relax*wn(1:2); bhi(:, e) = bhi(:, e) + bound_relax*wn(1:2)
+      end do
+    end if
+    do e = 1, mesh%n_elems
+      if (mesh%elem(e)%is_ghost) cycle
+      es = 0.0_DOUBLE
+      do k = 1, merge(mesh%elem(e)%n_sub_faces, mesh%elem(e)%n_faces, subface_quad)
+        if (subface_quad) then
+          id = mesh%elem(e)%sub_face(k)
+          do iq = 1, n_qp
+            th(1, e) = min(th(1, e), theta_at(qpw(1:3, iq, id)))
+          end do
+        else
+          id = mesh%elem(e)%face(k)
+          if (mesh%face(id)%n_vert /= 4 .and. mesh%face(id)%n_vert /= 3) cycle
+          if (boundary_2d .and. abs(abs(mesh%face(id)%norm(3)) - 1.0_DOUBLE) < 1.0e-6_DOUBLE) cycle
+          do iq = 1, merge(3_ENTIER, n_qp, mesh%face(id)%n_vert == 3)
+            th(1, e) = min(th(1, e), theta_at(qpw(1:3, iq, id)))
+          end do
+        end if
+      end do
+      do k = 1, mesh%elem(e)%n_vert
+        th(1, e) = min(th(1, e), theta_at(mesh%vert(mesh%elem(e)%vert(k))%coord))
+      end do
+      if (bound_smooth > 0) th(1, e) = min(th(1, e), 1.0_DOUBLE/(1.0_DOUBLE + es))
+    end do
+    n_theta = count(th(1, :) < 1.0_DOUBLE); theta_min = minval(th)
+    if (.not. allocated(diag_theta)) allocate(diag_theta(mesh%n_elems))
+    diag_theta = th(1, :)
+    if (num_procs > 1) call mpi_memory_exchange(mpi_send_recv, mesh%n_elems, 1_ENTIER, th)
+    do e = 1, mesh%n_elems
+      grad(:, :, e) = th(1, e)*grad(:, :, e)
+      if (order >= 3 .and. allocated(hess)) then
+        hess(:, :, :, e) = th(1, e)*hess(:, :, :, e)
+      end if
+    end do
+  contains
+    real(kind=DOUBLE) function theta_at(x) result(t)
+      real(kind=DOUBLE), intent(in) :: x(3)
+      real(kind=DOUBLE) :: dx(3), du(5), w(5), wc(5), rmin, pmin
+      integer(kind=ENTIER) :: a, b
+      dx = x - mesh%elem(e)%coord
+      du = matmul(grad(:, :, e), dx)
+      if (order >= 3 .and. allocated(hess)) then
+        do b = 1, 3
+          do a = 1, 3
+            du = du + 0.5_DOUBLE*hess(:, a, b, e)*(dx(a)*dx(b) - cell_moment(a, b, e))
+          end do
+        end do
+        wc = conserv_to_primit(prim(:, e))
+      else
+        wc = prim(:, e)
+      end if
+      rmin = theta_floor*wc(1); pmin = theta_floor*wc(5)
+      t = 1.0_DOUBLE
+      if (wc(1) + du(1) < rmin) t = (wc(1) - rmin)/(-du(1))
+      if (order >= 3) then
+        w = conserv_to_primit(prim(:, e) + t*du)
+      else
+        w = wc + t*du
+      end if
+      if (w(5) < pmin) t = t*(wc(5) - pmin)/(wc(5) - w(5))
+      if (bound_relax < 0.0_DOUBLE) return
+      if (allocated(bound_exempt)) then
+        if (bound_exempt(e)) return
+      end if
+      if (bound_smooth > 0) then
+        if (order >= 3) then
+          w = conserv_to_primit(prim(:, e) + t*du)
+        else
+          w = wc + t*du
+        end if
+        es = es + excess(t*du(1), 1, wc(1)) + excess(w(5) - wc(5), 5, wc(5))
+        if (bound_smooth == 2) return
+      end if
+      if (du(1) > 0.0_DOUBLE) t = min(t, max(0.0_DOUBLE, (bhi(1, e) - wc(1))/du(1)))
+      if (du(1) < 0.0_DOUBLE) t = min(t, max(0.0_DOUBLE, (blo(1, e) - wc(1))/du(1)))
+      do a = 1, 3   ! secant on p (nonlinear in t at order 3)
+        if (order >= 3) then
+          w = conserv_to_primit(prim(:, e) + t*du)
+        else
+          w = wc + t*du
+        end if
+        if (w(5) > bhi(2, e) .and. w(5) > wc(5)) t = t*max(0.0_DOUBLE, bhi(2, e) - wc(5))/(w(5) - wc(5))
+        if (w(5) < blo(2, e) .and. w(5) < wc(5)) t = t*max(0.0_DOUBLE, wc(5) - blo(2, e))/(wc(5) - w(5))
+      end do
+    end function theta_at
+
+    ! 1/theta - 1 for an excursion dq of variable iv (1: rho, 5: p): q_c + theta dq = q_c + f(dq),
+    ! f = dq up to A, else A + R tanh((dq - A)/R), A distance to m, M (1) or to the relaxed bound (2), R = r (M - m)
+    real(kind=DOUBLE) function excess(dq, iv, wcv) result(x)
+      real(kind=DOUBLE), intent(in) :: dq, wcv
+      integer, intent(in) :: iv
+      real(kind=DOUBLE) :: a, r, f
+      integer :: j
+      j = merge(1, 2, iv == 1)
+      r = bound_relax*rng(j, e)
+      if (dq > 0.0_DOUBLE) then
+        a = max(0.0_DOUBLE, bhi(j, e) - merge(r, 0.0_DOUBLE, bound_smooth == 1) - wcv)
+      else
+        a = max(0.0_DOUBLE, wcv - (blo(j, e) + merge(r, 0.0_DOUBLE, bound_smooth == 1)))
+      end if
+      x = 0.0_DOUBLE
+      if (abs(dq) <= a) return
+      f = a
+      if (r > 0.0_DOUBLE) f = a + r*tanh((abs(dq) - a)/r)
+      x = 1.0e30_DOUBLE
+      if (f > 0.0_DOUBLE) x = abs(dq)/f - 1.0_DOUBLE
+    end function excess
+  end subroutine scale_to_positive
+
+  ! Nodal-gradient error of q_bb = x_b^2/2 and q_bc = x_b x_c (b<c), from their exact cell averages
+  subroutine setup_grad_2exact(mesh)
+    type(mesh_type), intent(in) :: mesh
+    integer(kind=ENTIER), parameter :: ib(6) = (/1, 2, 3, 1, 1, 2/), ic(6) = (/1, 2, 3, 2, 3, 3/)
+    real(kind=DOUBLE), dimension(:, :), allocatable :: qf, dq, dqv
+    logical, dimension(:), allocatable :: okv
+    real(kind=DOUBLE), dimension(3) :: x, gex
+    integer(kind=ENTIER) :: e, i, iv, a, b, nd
+
+    allocate(qf(9, mesh%n_elems), dq(27, mesh%n_elems))
+    do e = 1, mesh%n_elems
+      x = mesh%elem(e)%coord
+      do i = 1, 6
+        if (i <= 3) then
+          qf(i, e) = 0.5_DOUBLE * (x(ib(i))**2 + cell_moment(ib(i), ib(i), e))
+        else
+          qf(i, e) = x(ib(i)) * x(ic(i)) + cell_moment(ib(i), ic(i), e)
+        end if
+      end do
+      qf(7:9, e) = x
+    end do
+    ! x, y, z appended: a vertex is used only if its stencil recovers their gradients exactly
+    call compute_next_order_derivative(mesh, 3_ENTIER, 9_ENTIER, boundary_2d, &
+      qf, dq, deriv_order=2_ENTIER, dphi_v_out=dqv, valid_v_out=okv)
+    allocate(q2_err(3, 6, mesh%n_vert), q2_ok(mesh%n_vert))
+    q2_err = 0.0_DOUBLE
+    do iv = 1, mesh%n_vert
+      q2_ok(iv) = okv(iv) .and. (aho_gg_boundary_ls .or. .not. mesh%vert(iv)%is_bound)
+      nd = merge(2, 3, boundary_2d)
+      do a = 1, nd
+        do b = 1, nd
+          if (abs(dqv((a-1)*9 + 6 + b, iv) - merge(1.0_DOUBLE, 0.0_DOUBLE, a == b)) > 1.0e-8_DOUBLE) q2_ok(iv) = .false.
+        end do
+      end do
+      if (.not. q2_ok(iv)) cycle
+      x = mesh%vert(iv)%coord
+      do i = 1, 6
+        gex = 0.0_DOUBLE
+        if (i <= 3) then
+          gex(ib(i)) = x(ib(i))
+        else
+          gex(ib(i)) = x(ic(i)); gex(ic(i)) = x(ib(i))
+        end if
+        q2_err(:, i, iv) = dqv((/i, 9 + i, 18 + i/), iv) - gex
+        if (boundary_2d .and. (ib(i) == 3 .or. ic(i) == 3)) q2_err(:, i, iv) = 0.0_DOUBLE
+      end do
+      if (boundary_2d) q2_err(3, :, iv) = 0.0_DOUBLE
+    end do
+    deallocate(qf, dq, dqv, okv)
+  end subroutine setup_grad_2exact
+
+  ! grad_c += sum_v w_v [ H_c (x_c - x_v) - E_v(H_c) ], same vertex weights as the gradient blend
+  subroutine correct_grad_2exact(mesh, oi1, ok1, hess_flat, grad_flat)
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(:), intent(in) :: oi1
+    logical, dimension(:), intent(in) :: ok1
+    real(kind=DOUBLE), dimension(:, :), intent(in) :: hess_flat
+    real(kind=DOUBLE), dimension(:, :), intent(inout) :: grad_flat
+    integer(kind=ENTIER), parameter :: ib(6) = (/1, 2, 3, 1, 1, 2/), ic(6) = (/1, 2, 3, 2, 3, 3/)
+    real(kind=DOUBLE), dimension(:, :), allocatable :: num
+    real(kind=DOUBLE), dimension(:), allocatable :: den
+    real(kind=DOUBLE), dimension(5, 3, 3) :: h
+    real(kind=DOUBLE), dimension(5, 6) :: hq
+    real(kind=DOUBLE), dimension(3) :: dx
+    real(kind=DOUBLE) :: w, sv
+    integer(kind=ENTIER) :: iv, j, e, a, b, c, v, i
+
+    allocate(num(15, mesh%n_elems), den(mesh%n_elems))
+    num = 0.0_DOUBLE; den = 0.0_DOUBLE
+    do iv = 1, mesh%n_vert
+      if (.not. (ok1(iv) .and. q2_ok(iv))) cycle
+      w = vertex_weno_weight(iv, oi1(iv))
+      do j = 1, mesh%vert(iv)%n_sub_elems_neigh
+        e = mesh%sub_elem(mesh%vert(iv)%sub_elem_neigh(j))%mesh_elem
+        sv = mesh%sub_elem(mesh%vert(iv)%sub_elem_neigh(j))%volume * w
+        do c = 1, 3
+          do b = 1, 3
+            h(:, b, c) = 0.5_DOUBLE * (hess_flat((c-1)*15 + (b-1)*5 + 1:(c-1)*15 + (b-1)*5 + 5, e) &
+              + hess_flat((b-1)*15 + (c-1)*5 + 1:(b-1)*15 + (c-1)*5 + 5, e))
+          end do
+        end do
+        do i = 1, 6
+          hq(:, i) = h(:, ib(i), ic(i))
+        end do
+        dx = mesh%elem(e)%coord - mesh%vert(iv)%coord
+        if (boundary_2d) dx(3) = 0.0_DOUBLE
+        do a = 1, 3
+          do v = 1, 5
+            num((a-1)*5 + v, e) = num((a-1)*5 + v, e) + sv * (sum(h(v, a, :) * dx) &
+              - sum(q2_err(a, :, iv) * hq(v, :)))
+          end do
+        end do
+        den(e) = den(e) + sv
+      end do
+    end do
+    do e = 1, mesh%n_elems
+      if (den(e) > 0.0_DOUBLE) grad_flat(:, e) = grad_flat(:, e) + num(:, e) / den(e)
+    end do
+    deallocate(num, den)
+  end subroutine correct_grad_2exact
+
+  ! Nodal gradient minus its quadratic error E_v(H_v), H_v = symmetrised nodal Hessian
+  subroutine correct_node_grad_2exact(mesh, hess_p, grad_p_flat)
+    type(mesh_type), intent(in) :: mesh
+    real(kind=DOUBLE), dimension(:, :, :, :), intent(in) :: hess_p
+    real(kind=DOUBLE), dimension(:, :), intent(inout) :: grad_p_flat
+    integer(kind=ENTIER), parameter :: ib(6) = (/1, 2, 3, 1, 1, 2/), ic(6) = (/1, 2, 3, 2, 3, 3/)
+    integer(kind=ENTIER) :: iv, a, v, i
+    real(kind=DOUBLE) :: hq(5, 6)
+    do iv = 1, mesh%n_vert
+      if (.not. q2_ok(iv)) cycle
+      do i = 1, 6
+        hq(:, i) = 0.5_DOUBLE * (hess_p(:, ib(i), ic(i), iv) + hess_p(:, ic(i), ib(i), iv))
+      end do
+      do a = 1, 3
+        do v = 1, 5
+          grad_p_flat((a-1)*5 + v, iv) = grad_p_flat((a-1)*5 + v, iv) - sum(q2_err(a, :, iv) * hq(v, :))
+        end do
+      end do
+    end do
+  end subroutine correct_node_grad_2exact
 
   logical function positive_reconstruction_at(prim, grad, hess, e, xq, xc) result(is_positive)
     real(kind=DOUBLE), dimension(:, :), intent(in) :: prim
@@ -1877,10 +2645,23 @@ end subroutine three_wave
       qpw(:,:,i) = 0.0_DOUBLE
       pts = 0.0_DOUBLE
       wts = 0.0_DOUBLE
-      if (mesh%face(i)%n_vert /= 4) cycle
-      do j = 1, 4
-        face_coords(:,j) = mesh%vert(mesh%face(i)%vert(j))%coord
-      end do
+      if (mesh%face(i)%n_vert == 3 .and. order >= 2) then
+        ! 3-point Gauss rule (degree 2), point j next to vertex j
+        do j = 1, 3
+          face_coords(:,j) = mesh%vert(mesh%face(i)%vert(j))%coord
+        end do
+        do j = 1, 3
+          qpw(1:3,j,i) = (3.0_DOUBLE*face_coords(:,j) + sum(face_coords(:,1:3), dim=2)) / 6.0_DOUBLE
+          qpw(4,j,i) = mesh%face(i)%area / 3.0_DOUBLE
+        end do
+        cycle
+      end if
+      if (mesh%face(i)%n_vert /= 4 .and. mesh%face(i)%n_vert /= 3) cycle
+      if (mesh%face(i)%n_vert == 4) then
+        do j = 1, 4
+          face_coords(:,j) = mesh%vert(mesh%face(i)%vert(j))%coord
+        end do
+      end if
       if (order>=2) then
         if (subface_quadrature_id == SUBFACE_QUAD_SIMPSON) then
           call quad_simpson(face_coords, pts, wts)

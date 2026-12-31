@@ -714,6 +714,31 @@ contains
     deallocate(WORK)
   end subroutine pseudo_inverse_inplace_lapack
 
+  ! pseudo-inverse of a rectangular m x n matrix, m >= n, by SVD;
+  ! info = 1 if m < n or a singular value is below 1e-8 of the largest (rank deficient)
+  subroutine pseudo_inverse_lapack(a, a_pinv, info)
+    implicit none
+
+    real(kind=DOUBLE), intent(in) :: a(:, :)
+    real(kind=DOUBLE), allocatable, intent(out) :: a_pinv(:, :)
+    integer, intent(out) :: info
+    real(kind=DOUBLE) :: a_work(size(a, 1), size(a, 2)), sv(size(a, 2)), u_sv(size(a, 1), size(a, 2))
+    real(kind=DOUBLE) :: vt_sv(size(a, 2), size(a, 2)), work(64*sum(shape(a)) + 400)
+    integer :: k, m, n
+
+    m = size(a, 1); n = size(a, 2)
+    allocate(a_pinv(n, m)); a_pinv = 0.0_DOUBLE; info = 1
+    if (m < n) return
+    a_work = a
+    call dgesvd('S', 'S', m, n, a_work, m, sv, u_sv, m, vt_sv, n, work, size(work), k)
+    if (k /= 0 .or. sv(n) < 1.0e-8_DOUBLE*sv(1)) return
+    do k = 1, n
+      u_sv(:, k) = u_sv(:, k)/sv(k)
+    end do
+    a_pinv = matmul(transpose(vt_sv), transpose(u_sv))
+    info = 0
+  end subroutine pseudo_inverse_lapack
+
   pure subroutine lu_inverse_modif_input_no_swp_inplace(n, A)
     implicit none
 

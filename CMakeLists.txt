@@ -197,6 +197,8 @@ target_link_libraries(shock_adapt PUBLIC arbitrary_high_order)
 add_library(silvia STATIC
   src/silvia/silvia_base_module.F90
   src/silvia/silvia_errors_module.F90
+  src/silvia/silvia_derivatives_module.F90
+  src/silvia/silvia_cweno_module.F90
 )
 target_link_libraries(silvia PUBLIC core arbitrary_high_order ns)
 set_target_properties(silvia PROPERTIES Fortran_MODULE_DIRECTORY ${CMAKE_BINARY_DIR}/mod/silvia)
@@ -214,6 +216,8 @@ add_executable(subfvahotest      src/arbitrary_high_order/arbitrary_high_order_m
 add_executable(subfvale          src/ale/ale_main.F90)
 add_executable(subfvshockadapt   src/shock_adapt/shock_adapt_main.F90)
 add_executable(subfvsilvia       src/silvia/silvia_main.F90)
+add_executable(subfvnssilvia     src/silvia/silvia_ns_main.F90)
+add_executable(subfvsilviaderiv  test_silvia/derivatives_exactness/derivatives_exactness.F90)
 
 target_link_libraries(subfvns          ns)
 target_link_libraries(subfvshear       ns)
@@ -226,6 +230,10 @@ target_link_libraries(subfvahotest     arbitrary_high_order)
 target_link_libraries(subfvale         ale)
 target_link_libraries(subfvshockadapt  shock_adapt)
 target_link_libraries(subfvsilvia      silvia)
+target_link_libraries(subfvnssilvia    silvia)
+target_link_libraries(subfvsilviaderiv silvia)
+set_target_properties(subfvsilviaderiv PROPERTIES Fortran_MODULE_DIRECTORY ${CMAKE_BINARY_DIR}/mod/silviaderiv)
+set_target_properties(subfvnssilvia PROPERTIES Fortran_MODULE_DIRECTORY ${CMAKE_BINARY_DIR}/mod/silvia_ns)
 
 install(TARGETS subfvns subfvshear subfvacoustic subfvlagrange subfvgreshoconv subfvrbf subfvale subfvshockadapt subfvsilvia
   RUNTIME DESTINATION bin
